@@ -19,6 +19,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Fetch closed PRs, push branches, & open new PRs
         env:
@@ -41,7 +42,7 @@ jobs:
             BRANCH_NAME="restore-pr-${PR_NUM}"
             echo "Fetching closed PR #${PR_NUM} from ${UPSTREAM}..."
             
-            git fetch "https://github.com/${UPSTREAM}.git" "pull/${PR_NUM}/head:${BRANCH_NAME}"
+            git fetch "https://github.com{UPSTREAM}.git" "pull/${PR_NUM}/head:${BRANCH_NAME}"
             git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
             ORIGINAL_TITLE=$(gh pr view "${PR_NUM}" --repo "${UPSTREAM}" --json title --jq .title)
