@@ -1,0 +1,468 @@
+name: Solve Upstream Issue
+run-name: "${{ (contains(inputs.issue_numbers, ',') || contains(inputs.issue_numbers, ' ')) && format('Fix of issues {0}', inputs.issue_numbers) || format('Fix of issue {0}', inputs.issue_numbers) }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      issue_numbers:
+        description: "Upstream issue numbers (e.g. 150 or 150, 160)"
+        required: true
+      extra_instructions:
+        description: "Optional guidance for OpenCode"
+        required: false
+        default: ""
+      model_timeout:
+        description: "Minutes per model attempt (default 6)"
+        required: false
+        default: "6"
+      skip_existing_branches:
+        description: "Skip issues that already have a fix branch on your fork"
+        type: boolean
+        required: false
+        default: true
+      improve_existing_branch:
+        description: "Improve/refine existing fix branch on your fork instead of starting fresh"
+        type: boolean
+        required: false
+        default: false
+      target_branch:
+        description: "Branch name(s) to improve (optional — leave blank when toggle is on to refine all existing fork branches)"
+        required: false
+        default: ""
+      run_tests:
+        description: "Verify fixes with cargo test (in addition to cargo check)"
+        type: boolean
+        required: false
+        default: true
+
+jobs:
+  solve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream karem505/whatRust (master)
+        run: |
+          set -euo pipefail
+          REPO="karem505/whatRust"
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch "https://github.com/${REPO}.git" master
+          git update-ref refs/upstream/master FETCH_HEAD
+          git reset --hard refs/upstream/master
+
+      - name: Auto-detect & install upstream system, Rust, and frontend dependencies
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_APTS=""
+          if [ -d ".github/workflows" ]; then
+            UPSTREAM_APTS=$(grep -rhoE 'apt-get install[^|;&]+' .github/workflows/ 2>/dev/null \
+              | sed -E 's/apt-get install//g; s/-[a-zA-Z0-9-]+//g' \
+              | tr ' \t\r\n' '\n' \
+              | grep -E '^[a-z0-9][a-z0-9.+:-]+$' \
+              | grep -Ev '^(sudo|apt|get|install|update|upgrade|true|false)$' \
+              | sort -u | paste -sd ' ' - || true)
+          fi
+
+          BASE_APTS="build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev"
+          if [ -f "src-tauri/Cargo.toml" ] || grep -qi 'tauri' Cargo.toml 2>/dev/null; then
+            BASE_APTS="${BASE_APTS} libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libgtk-3-dev"
+          fi
+
+          ALL_APTS=$(printf '%s %s\n' "$BASE_APTS" "$UPSTREAM_APTS" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
+          if [ -n "$ALL_APTS" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $ALL_APTS || {
+              for pkg in $ALL_APTS; do
+                sudo apt-get install -y --no-install-recommends "$pkg" || true
+              done
+            }
+          fi
+
+          if [ -f "rust-toolchain.toml" ] || [ -f "rust-toolchain" ]; then
+            rustup show active-toolchain >/dev/null
+          fi
+
+          if [ -f "package.json" ]; then
+            if [ -f "bun.lockb" ] || [ -f "bun.lock" ]; then
+              if ! command -v bun >/dev/null 2>&1; then
+                curl -fsSL https://bun.sh/install | bash
+                export PATH="$HOME/.bun/bin:$PATH"
+                echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
+              fi
+              bun install --frozen-lockfile || bun install
+              if jq -e '.scripts.build' package.json >/dev/null 2>&1; then
+                bun run build || true
+              fi
+            elif [ -f "pnpm-lock.yaml" ]; then
+              corepack enable || npm install -g pnpm
+              pnpm install --frozen-lockfile || pnpm install
+              if jq -e '.scripts.build' package.json >/dev/null 2>&1; then
+                pnpm build || true
+              fi
+            elif [ -f "yarn.lock" ]; then
+              corepack enable || npm install -g yarn
+              yarn install --frozen-lockfile || yarn install
+              if jq -e '.scripts.build' package.json >/dev/null 2>&1; then
+                yarn build || true
+              fi
+            else
+              npm ci || npm install
+              if jq -e '.scripts.build' package.json >/dev/null 2>&1; then
+                npm run build || true
+              fi
+            fi
+          fi
+
+      - name: Cache Rust dependencies and target build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            src-tauri
+          save-if: "true"
+
+      - name: Pre-fetch Cargo crates
+        run: |
+          set -euo pipefail
+          if [ -f "Cargo.toml" ]; then
+            cargo fetch
+          fi
+          if [ -f "src-tauri/Cargo.toml" ]; then
+            cargo fetch --manifest-path src-tauri/Cargo.toml
+          fi
+
+      - name: Solve Issues with OpenCode & Push Branches
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CI: "true"
+          RAW_ISSUES: ${{ inputs.issue_numbers }}
+          EXTRA_NOTE: ${{ inputs.extra_instructions }}
+          RAW_TIMEOUT: ${{ inputs.model_timeout }}
+          SKIP_EXISTING: ${{ inputs.skip_existing_branches }}
+          IMPROVE_EXISTING: ${{ inputs.improve_existing_branch }}
+          RAW_TARGET_BRANCH: ${{ inputs.target_branch }}
+          RUN_TESTS: ${{ inputs.run_tests }}
+        run: |
+          set -euo pipefail
+          UPSTREAM="karem505/whatRust"
+          FORK="${{ github.repository }}"
+
+          ISSUE_LIST=$(printf '%s' "$RAW_ISSUES" | tr -cs '0-9' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' - || true)
+          if [ -z "$ISSUE_LIST" ]; then
+            echo "::error::No valid numeric issue numbers provided in issue_numbers."
+            exit 1
+          fi
+
+          TIMEOUT_MINS=$(printf '%s' "$RAW_TIMEOUT" | tr -cd '0-9')
+          [ -z "$TIMEOUT_MINS" ] && TIMEOUT_MINS=6
+          [ "$TIMEOUT_MINS" -lt 2 ] && TIMEOUT_MINS=2
+          [ "$TIMEOUT_MINS" -gt 20 ] && TIMEOUT_MINS=20
+
+          if [ -f "Cargo.toml" ]; then
+            CARGO_PATH="Cargo.toml"
+          elif [ -f "src-tauri/Cargo.toml" ]; then
+            CARGO_PATH="src-tauri/Cargo.toml"
+          else
+            echo "::error::Could not locate Cargo.toml or src-tauri/Cargo.toml."
+            exit 1
+          fi
+
+          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${FORK}.git"
+
+          TARGET_BRANCHES=""
+          if [ "${IMPROVE_EXISTING}" = "true" ]; then
+            CLEAN_TARGETS=$(printf '%s' "$RAW_TARGET_BRANCH" | tr ',' ' ' | tr -s ' ' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
+            if [ -n "$CLEAN_TARGETS" ]; then
+              TARGET_BRANCHES="$CLEAN_TARGETS"
+            else
+              TARGET_BRANCHES=$(git ls-remote --heads "$REMOTE_URL" \
+                | awk '{sub(/^refs\/heads\//, "", $2); print $2}' \
+                | grep -Ev '^(master|main)$' \
+                | awk 'NF && !seen[$0]++' \
+                | paste -sd ' ' - || true)
+              if [ -z "$TARGET_BRANCHES" ]; then
+                echo "::error::improve_existing_branch is enabled and target_branch is blank, but no non-master branches were found on ${FORK}."
+                exit 1
+              fi
+            fi
+          fi
+
+          npm install -g opencode-ai@latest
+          opencode models --refresh >/dev/null 2>&1 || true
+
+          ALL_FREE=$(opencode models opencode 2>/dev/null | grep -E '\-free$' || true)
+          DEEPSEEK_FREE=$(echo "$ALL_FREE" | grep -i 'deepseek' | head -n 1 || true)
+          HY_FREE=$(echo "$ALL_FREE" | grep -i 'hy4' | head -n 1 || true)
+          OTHER_FREE=$(echo "$ALL_FREE" | grep -Ev 'deepseek|hy4|jev' | head -n 1 || true)
+
+          if [ -n "$ALL_FREE" ]; then
+            FREE_MODELS=$(printf "%s\n%s\n%s\n" "$DEEPSEEK_FREE" "$HY_FREE" "$OTHER_FREE" | awk 'NF && !seen[$0]++' | head -n 2 | paste -sd ' ' -)
+          else
+            FREE_MODELS="opencode/deepseek-v4.1-flash-free opencode/hy4-flash-free"
+          fi
+
+          {
+            echo "## Upstream Issue Solver Report"
+            echo ""
+            echo "- **Issues queued:** \`${ISSUE_LIST}\`"
+            echo "- **Cargo manifest:** \`${CARGO_PATH}\`"
+            echo "- **Models (max 2 × ${TIMEOUT_MINS}m):** \`${FREE_MODELS}\`"
+            echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${TARGET_BRANCHES:+ (\`${TARGET_BRANCHES}\`)}"
+            echo "- **Test verification:** \`${RUN_TESTS}\`"
+            echo ""
+            echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
+            echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          SUCCEEDED=""
+          FAILED=""
+
+          for ISSUE_NUM in $ISSUE_LIST; do
+            if [ "${IMPROVE_EXISTING}" = "true" ]; then
+              BRANCH_CANDIDATES="$TARGET_BRANCHES"
+            else
+              BRANCH_CANDIDATES="fix-issue-${ISSUE_NUM}"
+            fi
+
+            for BRANCH in $BRANCH_CANDIDATES; do
+              SAFE_BRANCH_ID=$(printf '%s' "$BRANCH" | tr '/:' '__')
+              ISSUE_FILE="/tmp/opencode-issue-${ISSUE_NUM}-${SAFE_BRANCH_ID}.json"
+              LOG_FILE="/tmp/opencode-log-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
+              UPSTREAM_URL="https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}"
+              DIFF_URL="https://github.com/${FORK}/compare/master...${BRANCH}"
+              PR_BASE_URL="https://github.com/${UPSTREAM}/compare/master...${FORK%%/*}:${FORK##*/}:${BRANCH}?expand=1"
+
+              rm -f "$ISSUE_FILE" "$LOG_FILE"
+
+              BRANCH_EXISTS=0
+              if git ls-remote --exit-code --heads "$REMOTE_URL" "$BRANCH" >/dev/null 2>&1; then
+                BRANCH_EXISTS=1
+              fi
+
+              if [ "${IMPROVE_EXISTING}" = "true" ] && [ "$BRANCH_EXISTS" -eq 0 ]; then
+                FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Branch not found* | Failed (Branch \`${BRANCH}\` not found on fork) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+
+              if [ "$BRANCH_EXISTS" -eq 1 ] && [ "${IMPROVE_EXISTING}" != "true" ] && [ "${SKIP_EXISTING}" = "true" ]; then
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Existing branch* | Skipped | - | - | [View Diff](${DIFF_URL}) | [Create PR](${PR_BASE_URL}) |" >> "$GITHUB_STEP_SUMMARY"
+                SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}"
+                continue
+              fi
+
+              IMPROVING_MODE=0
+              BASE_REF="refs/upstream/master"
+              EXISTING_DIFF=""
+
+              if [ "$BRANCH_EXISTS" -eq 1 ] && [ "${IMPROVE_EXISTING}" = "true" ]; then
+                git fetch "$REMOTE_URL" "${BRANCH}:refs/remotes/fork/${SAFE_BRANCH_ID}"
+                git update-ref "refs/base/${SAFE_BRANCH_ID}" "refs/remotes/fork/${SAFE_BRANCH_ID}"
+                BASE_REF="refs/base/${SAFE_BRANCH_ID}"
+                git reset --hard "$BASE_REF"
+                git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
+                git checkout -B "$BRANCH"
+                EXISTING_DIFF=$(git diff refs/upstream/master..HEAD 2>/dev/null | head -c 12000 || true)
+                IMPROVING_MODE=1
+              else
+                git reset --hard refs/upstream/master
+                git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
+                git checkout -B "$BRANCH"
+              fi
+
+              if ! gh issue view "$ISSUE_NUM" --repo "$UPSTREAM" --json title,body,comments,state > "$ISSUE_FILE"; then
+                rm -f "$ISSUE_FILE"
+                FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Not found* | Failed (Issue not found) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+
+              ISSUE_TITLE=$(jq -r '.title // "Untitled"' "$ISSUE_FILE" | tr '|\r\n`' '-   "' | tr -s ' ' | cut -c1-100)
+              ISSUE_STATE=$(jq -r '.state // "UNKNOWN"' "$ISSUE_FILE")
+              REPO_FILES=$(git ls-files | head -n 200 | paste -sd ', ' -)
+              CARGO_CONTENT=$(head -c 4000 "$CARGO_PATH" 2>/dev/null || true)
+              TAURI_COMMANDS=$(grep -rn -A 2 '#\[tauri::command\]' src-tauri/src/ 2>/dev/null | head -n 120 || true)
+
+              KEYWORDS=$(jq -r '"\(.title) \(.body // "")"' "$ISSUE_FILE" \
+                | tr -cs 'A-Za-z0-9_' '\n' \
+                | awk 'length($0) >= 4' \
+                | grep -Eiv '^(this|that|with|from|have|when|what|where|which|their|there|these|those|would|could|should|about|after|before|issue|error|feature|request|please|thanks|currently|using|allow|support|version|macos|windows|linux|whatsapp|whatrust)$' \
+                | awk '!seen[tolower($0)]++' | head -n 12 | paste -sd '|' - || true)
+
+              CANDIDATE_HITS=""
+              if [ -n "$KEYWORDS" ]; then
+                CANDIDATE_HITS=$(git grep -inE "$KEYWORDS" -- 'src/*' 'src-tauri/src/*' 2>/dev/null | head -n 45 || true)
+              fi
+
+              jq --arg files "$REPO_FILES" \
+                 --arg cargo "$CARGO_CONTENT" \
+                 --arg cpath "$CARGO_PATH" \
+                 --arg cmds "$TAURI_COMMANDS" \
+                 --arg hits "$CANDIDATE_HITS" \
+                 --arg ediff "$EXISTING_DIFF" '{
+                issue: '"${ISSUE_NUM}"',
+                state: .state,
+                title: .title,
+                body: (.body // "" | .[0:10000]),
+                comments: [(.comments // [])[-5:][] | {author: .author.login, body: (.body // "" | .[0:2000])}],
+                cargo_manifest: $cpath,
+                candidate_code_hits: $hits,
+                tauri_commands: $cmds,
+                existing_branch_diff: $ediff,
+                repo_files: $files,
+                cargo_toml: $cargo
+              }' "$ISSUE_FILE" > "${ISSUE_FILE}.tmp" && mv "${ISSUE_FILE}.tmp" "$ISSUE_FILE"
+
+              ISSUE_SNAPSHOT=$(jq -c '{issue, state, title, body, comments, cargo_manifest, candidate_code_hits, tauri_commands}' "$ISSUE_FILE")
+
+              if [ "$IMPROVING_MODE" -eq 1 ]; then
+                PROMPT_TEXT=$(printf '%s\n' \
+                  "Improve and refine the existing fix on branch '${BRANCH}' for upstream issue #${ISSUE_NUM} in ${UPSTREAM}." \
+                  "IMPORTANT: This branch ALREADY contains an initial implementation. Review the existing diff below and improve/complete/fix it according to the issue description, comments, and any extra guidance—do NOT discard valid existing work unless required." \
+                  "EXISTING BRANCH DIFF AGAINST UPSTREAM MASTER:" \
+                  "${EXISTING_DIFF}" \
+                  "" \
+                  "FULL ISSUE CONTEXT:" \
+                  "${ISSUE_SNAPSHOT}" \
+                  "" \
+                  "EXECUTION PROTOCOL (SPEED & ACCURACY):" \
+                  "1. Turn 1 -> Inspect the modified files in the existing branch diff and any related candidate_code_hits." \
+                  "2. Turn 2 -> Apply clean, targeted improvements directly to the target Rust/frontend file(s). Never exit with 0 new edits." \
+                  "3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is ${CARGO_PATH}. For #[cfg(target_os = \"macos\")] or #[cfg(target_os = \"windows\")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux." \
+                  "4. Verification: run \`cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests\` (and targeted \`cargo test --manifest-path ${CARGO_PATH} <test_name>\`) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo.")
+              else
+                PROMPT_TEXT=$(printf '%s\n' \
+                  "Resolve upstream issue #${ISSUE_NUM} in ${UPSTREAM} immediately and surgically." \
+                  "FULL CONTEXT (already fetched—do NOT run directory listings or broad searches first):" \
+                  "${ISSUE_SNAPSHOT}" \
+                  "" \
+                  "EXECUTION PROTOCOL (SPEED & ACCURACY):" \
+                  "1. Turn 1 -> Open the exact file(s) shown in candidate_code_hits / tauri_commands (full repo_files list is also at ${ISSUE_FILE} if needed)." \
+                  "2. Turn 2 -> Apply a minimal, focused edit directly to the target Rust/frontend file(s). Never exit with 0 edits unless the issue is 100% already solved on master (if so, output 'ALREADY_FIXED: <file>:<line>')." \
+                  "3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is ${CARGO_PATH}. For #[cfg(target_os = \"macos\")] or #[cfg(target_os = \"windows\")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux. Add unit tests for shared logic where helpful." \
+                  "4. Verification: run \`cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests\` (and targeted \`cargo test --manifest-path ${CARGO_PATH} <test_name>\`) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo.")
+              fi
+
+              if [ -n "$EXTRA_NOTE" ]; then
+                PROMPT_TEXT=$(printf '%s\n\nEXTRA GUIDANCE:\n%s\n' "$PROMPT_TEXT" "$EXTRA_NOTE")
+              fi
+
+              SOLVED=0
+              USED_MODEL="-"
+              ATTEMPT_NOTES=""
+              PREV_FAILURE=""
+
+              for model in $FREE_MODELS; do
+                SHORT_MODEL="${model#opencode/}"
+                EXIT_CODE=0
+                : > "$LOG_FILE"
+
+                CURRENT_PROMPT="$PROMPT_TEXT"
+                if [ -n "$PREV_FAILURE" ]; then
+                  CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS MODEL ATTEMPT FAILED (%s) — avoid repeating that mistake and apply a working patch directly.\n' "$PROMPT_TEXT" "$PREV_FAILURE")
+                fi
+
+                timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
+                cat "$LOG_FILE"
+
+                REAL_CHANGES=$(git status --porcelain | grep -vE '^\?\? \.' || true)
+
+                if [ -n "$REAL_CHANGES" ]; then
+                  if printf '%s\n' "$REAL_CHANGES" | grep -qE ' (src/|index\.html|package\.json)' && [ -f "package.json" ] && jq -e '.scripts.build' package.json >/dev/null 2>&1; then
+                    if [ -f "bun.lockb" ] || [ -f "bun.lock" ]; then
+                      bun run build >/dev/null 2>&1 || true
+                    elif [ -f "pnpm-lock.yaml" ]; then
+                      pnpm build >/dev/null 2>&1 || true
+                    elif [ -f "yarn.lock" ]; then
+                      yarn build >/dev/null 2>&1 || true
+                    else
+                      npm run build >/dev/null 2>&1 || true
+                    fi
+                  fi
+
+                  CHECK_ERR=""
+                  if CHECK_OUT=$(cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests 2>&1); then
+                    if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
+                      SOLVED=1
+                      USED_MODEL="$model"
+                      break
+                    else
+                      TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
+                      PREV_FAILURE="${SHORT_MODEL} failed cargo test: ${TEST_SNIPPET}"
+                      ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: cargo test failed; "
+                    fi
+                  else
+                    CHECK_ERR=$(printf '%s' "$CHECK_OUT" | grep -E '^error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
+                    PREV_FAILURE="${SHORT_MODEL} failed cargo check: ${CHECK_ERR}"
+                    ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: cargo check failed (${CHECK_ERR}); "
+                  fi
+                elif [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ]; then
+                  PREV_FAILURE="${SHORT_MODEL} timed out before editing files—skip exploration and edit immediately"
+                  ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: timed out before editing; "
+                else
+                  MODEL_REASON=$(tr '\r\n' ' ' < "$LOG_FILE" | sed -E 's/\x1b\[[0-9;]*m//g' | tr -s ' ' | tail -c 140 | tr '|' '/')
+                  PREV_FAILURE="${SHORT_MODEL} exited with 0 edits (${MODEL_REASON})"
+                  ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: 0 edits (${MODEL_REASON:-no output}); "
+                fi
+
+                git reset --hard "$BASE_REF"
+                git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
+              done
+
+              rm -f "$ISSUE_FILE" "$LOG_FILE"
+
+              if [ "$SOLVED" -ne 1 ]; then
+                FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
+                CLEAN_NOTES=$(printf '%s' "${ATTEMPT_NOTES%; }" | tr '|' '/')
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} (${ISSUE_STATE}) | Failed on \`${BRANCH}\` (${CLEAN_NOTES}) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                continue
+              fi
+
+              git add -A
+              FILE_COUNT=$(git diff --name-only refs/upstream/master | wc -l | tr -d ' ')
+              CHANGED_FILES=$(git diff --name-only refs/upstream/master | head -n 15 | sed 's/^/- /')
+              if [ "$FILE_COUNT" -gt 15 ]; then
+                CHANGED_FILES=$(printf '%s\n- ...and %s more file(s)' "$CHANGED_FILES" "$((FILE_COUNT - 15))")
+              fi
+
+              VERIFY_NOTE="Verified with cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests"
+              if [ "${RUN_TESTS}" = "true" ]; then
+                VERIFY_NOTE="${VERIFY_NOTE} and cargo test --manifest-path ${CARGO_PATH} --lib --bins --tests"
+              fi
+
+              RAW_PR_TITLE="Fix #${ISSUE_NUM}: ${ISSUE_TITLE}"
+              if [ "${#RAW_PR_TITLE}" -gt 70 ]; then
+                PR_TITLE=$(printf '%s' "${RAW_PR_TITLE:0:67}" | sed 's/ [^ ]*$//')
+              else
+                PR_TITLE="$RAW_PR_TITLE"
+              fi
+
+              PR_BODY=$(printf "## Summary\n- Fixes %s#%s (%s)\n\n## Changed Files\n%s\n\n## Verification\n- %s." "$UPSTREAM" "$ISSUE_NUM" "$ISSUE_TITLE" "$CHANGED_FILES" "$VERIFY_NOTE")
+
+              git commit -m "$PR_TITLE" -m "$PR_BODY"
+              git push -u "$REMOTE_URL" "$BRANCH" --force
+
+              ENCODED_TITLE=$(jq -rn --arg v "$PR_TITLE" '$v|@uri')
+              ENCODED_BODY=$(jq -rn --arg v "$PR_BODY" '$v|@uri')
+              PR_URL="${PR_BASE_URL}&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
+
+              STATUS_LABEL="Fixed"
+              if [ "$IMPROVING_MODE" -eq 1 ]; then
+                STATUS_LABEL="Improved (\`${BRANCH}\`)"
+              fi
+
+              echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | ${STATUS_LABEL} | \`${USED_MODEL}\` | ${FILE_COUNT} file(s) | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$GITHUB_STEP_SUMMARY"
+              SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}(${BRANCH})"
+            done
+          done
+
+          echo "Succeeded:${SUCCEEDED:- none}"
+          echo "Failed:${FAILED:- none}"
+          [ -n "$SUCCEEDED" ] || exit 1
