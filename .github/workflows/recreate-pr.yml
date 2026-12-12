@@ -1,0 +1,51 @@
+name: Recreate Closed Pull Request
+
+on:
+  workflow_dispatch:
+    inputs:
+      closed_pr_number:
+        description: 'The number of the closed PR to recreate (e.g., 123)'
+        required: true
+        type: string
+      new_branch_name:
+        description: 'Name for the new branch (e.g., restore-pr-123)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  recreate-pr:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch closed PR and open a new one
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ inputs.closed_pr_number }}
+          NEW_BRANCH: ${{ inputs.new_branch_name }}
+        run: |
+          # 1. Fetch the exact commits from the closed PR into a new local branch
+          git fetch origin pull/${PR_NUMBER}/head:${NEW_BRANCH}
+
+          # 2. Push the new branch to the repository
+          git push origin ${NEW_BRANCH}
+
+          # 3. Grab the original title and body from the closed PR
+          ORIGINAL_TITLE=$(gh pr view ${PR_NUMBER} --json title --jq .title)
+          ORIGINAL_BODY=$(gh pr view ${PR_NUMBER} --json body --jq .body)
+
+          # 4. Open a brand-new PR with the same title, description, and a backlink
+          gh pr create \
+            --head "${NEW_BRANCH}" \
+            --title "${ORIGINAL_TITLE}" \
+            --body "Re-opened version of closed PR #${PR_NUMBER}
+
+          ---
+          ${ORIGINAL_BODY}"
