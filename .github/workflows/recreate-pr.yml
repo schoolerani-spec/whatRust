@@ -1,51 +1,55 @@
-name: Recreate Closed Pull Request
+name: Recreate Closed PR for whatRust
 
 on:
   workflow_dispatch:
     inputs:
       closed_pr_number:
-        description: 'The number of the closed PR to recreate (e.g., 123)'
+        description: 'Your closed PR number in karem505/whatRust (e.g., 123)'
         required: true
         type: string
       new_branch_name:
-        description: 'Name for the new branch (e.g., restore-pr-123)'
+        description: 'Name for the new branch in your fork (e.g., restore-pr-123)'
         required: true
         type: string
 
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
   recreate-pr:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Checkout your fork
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: Fetch closed PR and open a new one
+      - name: Fetch closed PR from karem505/whatRust and open a new one
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
+          UPSTREAM_REPO: "karem505/whatRust"
           PR_NUMBER: ${{ inputs.closed_pr_number }}
           NEW_BRANCH: ${{ inputs.new_branch_name }}
         run: |
-          # 1. Fetch the exact commits from the closed PR into a new local branch
-          git fetch origin pull/${PR_NUMBER}/head:${NEW_BRANCH}
+          # 1. Add karem505/whatRust as upstream and fetch your closed PR's commits
+          git remote add upstream "https://github.com{UPSTREAM_REPO}.git"
+          git fetch upstream pull/${PR_NUMBER}/head:${NEW_BRANCH}
 
-          # 2. Push the new branch to the repository
+          # 2. Push the recovered branch to your fork
           git push origin ${NEW_BRANCH}
 
-          # 3. Grab the original title and body from the closed PR
-          ORIGINAL_TITLE=$(gh pr view ${PR_NUMBER} --json title --jq .title)
-          ORIGINAL_BODY=$(gh pr view ${PR_NUMBER} --json body --jq .body)
+          # 3. Grab the original title and body from your closed PR
+          ORIGINAL_TITLE=$(gh pr view ${PR_NUMBER} --repo "${UPSTREAM_REPO}" --json title --jq .title)
+          ORIGINAL_BODY=$(gh pr view ${PR_NUMBER} --repo "${UPSTREAM_REPO}" --json body --jq .body)
 
-          # 4. Open a brand-new PR with the same title, description, and a backlink
+          # 4. Open a brand-new PR on karem505/whatRust targeting master
+          FORK_OWNER="${{ github.repository_owner }}"
           gh pr create \
-            --head "${NEW_BRANCH}" \
+            --repo "${UPSTREAM_REPO}" \
+            --base "master" \
+            --head "${FORK_OWNER}:${NEW_BRANCH}" \
             --title "${ORIGINAL_TITLE}" \
-            --body "Re-opened version of closed PR #${PR_NUMBER}
+            --body "Re-submitted version of closed PR #${PR_NUMBER}
 
           ---
           ${ORIGINAL_BODY}"
