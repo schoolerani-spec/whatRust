@@ -31,16 +31,18 @@ jobs:
           PR_NUMBER: ${{ inputs.closed_pr_number }}
           NEW_BRANCH: ${{ inputs.new_branch_name }}
         run: |
+          set -euo pipefail
+
           # 1. Add karem505/whatRust as upstream and fetch your closed PR's commits
-          git remote add upstream "https://github.com{UPSTREAM_REPO}.git"
-          git fetch upstream pull/${PR_NUMBER}/head:${NEW_BRANCH}
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream "pull/${PR_NUMBER}/head:${NEW_BRANCH}"
 
           # 2. Push the recovered branch to your fork
-          git push origin ${NEW_BRANCH}
+          git push origin "${NEW_BRANCH}"
 
           # 3. Grab the original title and body from your closed PR
-          ORIGINAL_TITLE=$(gh pr view ${PR_NUMBER} --repo "${UPSTREAM_REPO}" --json title --jq .title)
-          ORIGINAL_BODY=$(gh pr view ${PR_NUMBER} --repo "${UPSTREAM_REPO}" --json body --jq .body)
+          ORIGINAL_TITLE=$(gh pr view "${PR_NUMBER}" --repo "${UPSTREAM_REPO}" --json title --jq .title)
+          ORIGINAL_BODY=$(gh pr view "${PR_NUMBER}" --repo "${UPSTREAM_REPO}" --json body --jq .body)
 
           # 4. Open a brand-new PR on karem505/whatRust targeting master
           FORK_OWNER="${{ github.repository_owner }}"
