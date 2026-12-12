@@ -20,9 +20,9 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch closed PRs & push branches to fork
+      - name: Fetch closed PRs, push branches, & open new PRs
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
           RAW_PRS: ${{ inputs.closed_pr_number }}
         run: |
           set -euo pipefail
@@ -41,11 +41,19 @@ jobs:
             BRANCH_NAME="restore-pr-${PR_NUM}"
             echo "Fetching closed PR #${PR_NUM} from ${UPSTREAM}..."
             
-            git fetch "https://github.com/${UPSTREAM}.git" "pull/${PR_NUM}/head:${BRANCH_NAME}"
+            git fetch "https://github.com{UPSTREAM}.git" "pull/${PR_NUM}/head:${BRANCH_NAME}"
             git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
-            echo "--------------------------------------------------------"
-            echo "✅ Branch '${BRANCH_NAME}' pushed to your fork!"
-            echo "👉 Click here to open the PR: https://github.com/${UPSTREAM}/compare/master...${FORK_OWNER}:${BRANCH_NAME}?expand=1"
-            echo "--------------------------------------------------------"
+            ORIGINAL_TITLE=$(gh pr view "${PR_NUM}" --repo "${UPSTREAM}" --json title --jq .title)
+            ORIGINAL_BODY=$(gh pr view "${PR_NUM}" --repo "${UPSTREAM}" --json body --jq .body)
+
+            gh pr create \
+              --repo "${UPSTREAM}" \
+              --base "master" \
+              --head "${FORK_OWNER}:${BRANCH_NAME}" \
+              --title "${ORIGINAL_TITLE}" \
+              --body "Re-submitted version of closed PR #${PR_NUM}
+
+          ---
+          ${ORIGINAL_BODY}"
           done
