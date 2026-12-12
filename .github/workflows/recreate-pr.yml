@@ -1,23 +1,18 @@
-name: Recreate Closed PR for whatRust
+name: Recreate Closed PR Branch for whatRust
 
 on:
   workflow_dispatch:
     inputs:
       closed_pr_number:
-        description: 'Your closed PR number in karem505/whatRust (e.g., 123)'
-        required: true
-        type: string
-      new_branch_name:
-        description: 'Name for the new branch in your fork (e.g., restore-pr-123)'
+        description: 'Closed PR number(s) in karem505/whatRust (e.g., 123 or 123, 124)'
         required: true
         type: string
 
 permissions:
   contents: write
-  pull-requests: write
 
 jobs:
-  recreate-pr:
+  restore-branches:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout your fork
@@ -25,39 +20,32 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Fetch closed PR from karem505/whatRust and open a new one
+      - name: Fetch closed PRs & push branches to fork
         env:
-          GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
-          UPSTREAM_REPO: "karem505/whatRust"
-          PR_NUMBER: ${{ inputs.closed_pr_number }}
-          NEW_BRANCH: ${{ inputs.new_branch_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RAW_PRS: ${{ inputs.closed_pr_number }}
         run: |
           set -euo pipefail
+          UPSTREAM="karem505/whatRust"
+          FORK="${{ github.repository }}"
+          FORK_OWNER="${{ github.repository_owner }}"
+          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${FORK}.git"
 
-          if [[ -z "${GH_TOKEN:-}" ]]; then
-            echo "::error::Missing repository secret UPSTREAM_PAT. Create a fine-grained PAT or classic PAT with access to karem505/whatRust and permission to create pull requests, then add it as the UPSTREAM_PAT Actions secret."
+          PR_LIST=$(printf '%s' "$RAW_PRS" | tr -cs '0-9' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' - || true)
+          if [ -z "$PR_LIST" ]; then
+            echo "::error::Please enter at least one valid PR number."
             exit 1
           fi
 
-          # 1. Add karem505/whatRust as upstream and fetch your closed PR's commits
-          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
-          git fetch upstream "pull/${PR_NUMBER}/head:${NEW_BRANCH}"
+          for PR_NUM in $PR_LIST; do
+            BRANCH_NAME="restore-pr-${PR_NUM}"
+            echo "Fetching closed PR #${PR_NUM} from ${UPSTREAM}..."
+            
+            git fetch "https://github.com/${UPSTREAM}.git" "pull/${PR_NUM}/head:${BRANCH_NAME}"
+            git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
-          # 2. Push the recovered branch to your fork
-          git push origin "${NEW_BRANCH}"
-
-          # 3. Grab the original title and body from your closed PR
-          ORIGINAL_TITLE=$(gh pr view "${PR_NUMBER}" --repo "${UPSTREAM_REPO}" --json title --jq .title)
-          ORIGINAL_BODY=$(gh pr view "${PR_NUMBER}" --repo "${UPSTREAM_REPO}" --json body --jq .body)
-
-          # 4. Open a brand-new PR on karem505/whatRust targeting master
-          FORK_OWNER="${{ github.repository_owner }}"
-          gh pr create \
-            --repo "${UPSTREAM_REPO}" \
-            --base "master" \
-            --head "${FORK_OWNER}:${NEW_BRANCH}" \
-            --title "${ORIGINAL_TITLE}" \
-            --body "Re-submitted version of closed PR #${PR_NUMBER}
-
-          ---
-          ${ORIGINAL_BODY}"
+            echo "--------------------------------------------------------"
+            echo "✅ Branch '${BRANCH_NAME}' pushed to your fork!"
+            echo "👉 Click here to open the PR: https://github.com/${UPSTREAM}/compare/master...${FORK_OWNER}:${BRANCH_NAME}?expand=1"
+            echo "--------------------------------------------------------"
+          done
