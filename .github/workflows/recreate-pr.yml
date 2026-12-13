@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch closed PRs & push single-commit branches
+      - name: Fetch only your commits & push clean branch
         env:
           GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
           RAW_PRS: ${{ inputs.closed_pr_number }}
@@ -35,53 +35,56 @@ jobs:
           git config user.name "${FORK_OWNER}"
           git config user.email "${FORK_OWNER}@users.noreply.github.com"
 
-          DIFF_FILE="$(mktemp)"
-          trap 'rm -f "$DIFF_FILE"' EXIT
-
           PR_LIST=$(printf '%s' "$RAW_PRS" | tr -cs '0-9' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' - || true)
           if [ -z "$PR_LIST" ]; then
             echo "::error::Please enter at least one valid PR number."
             exit 1
           fi
 
+          # Always start from the freshest upstream master
           git fetch "https://github.com/${UPSTREAM}.git" "master:refs/remotes/upstream/master"
 
           for PR_NUM in $PR_LIST; do
             BRANCH_NAME="restore-pr-${PR_NUM}"
-            echo "Fetching diff for closed PR #${PR_NUM} from ${UPSTREAM}..."
+            PR_HEAD_REF="refs/pr-heads/${PR_NUM}"
+            echo "Inspecting commits for closed PR #${PR_NUM}..."
+
+            git fetch "https://github.com/${UPSTREAM}.git" "+pull/${PR_NUM}/head:${PR_HEAD_REF}"
+
+            # Keep ONLY non-merge commits authored by you (excludes bot & merge commits)
+            MY_COMMITS=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json commits \
+              --jq ".commits[] | select((.parents | length) == 1 and ([.authors[].login] | index(\"${FORK_OWNER}\"))) | .oid")
+
+            if [ -z "$MY_COMMITS" ]; then
+              echo "::error::No non-merge commits authored by ${FORK_OWNER} found in PR #${PR_NUM}."
+              exit 1
+            fi
+
+            git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
+            for SHA in $MY_COMMITS; do
+              echo "Cherry-picking your commit: $SHA"
+              git cherry-pick "$SHA"
+            done
+
+            git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
             ORIGINAL_TITLE=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json title --jq '.title // ""')
             ORIGINAL_BODY=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json body --jq '.body // ""')
 
-            # Fetch only the exact unified diff of the PR (excludes all merge/base history)
-            gh pr diff "$PR_NUM" --repo "$UPSTREAM" > "$DIFF_FILE"
-            if [ ! -s "$DIFF_FILE" ]; then
-              echo "::error::PR #${PR_NUM} has an empty diff."
-              exit 1
-            fi
+            # Neutralize "Closes/Fixes/Resolves #N" so upstream issue-solver automation does not re-trigger
+            SAFE_BODY=$(printf '%s' "$ORIGINAL_BODY" | sed -E 's/\b(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]]+#([0-9]+)/ref #\3/gi')
+            PR_BODY_TEXT=$(printf 'Re-submitted version of PR #%s\n\n---\n\n%s' "$PR_NUM" "$SAFE_BODY")
 
-            # Create a fresh branch on latest upstream/master with a single clean commit
-            git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
-            git apply --3way "$DIFF_FILE"
-            git add -A
-            git commit -m "$ORIGINAL_TITLE"
-
-            git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
-
-            PR_BODY_TEXT=$(printf 'Re-submitted version of closed PR #%s\n\n---\n\n%s' "$PR_NUM" "$ORIGINAL_BODY")
             ENCODED_TITLE=$(jq -rn --arg v "$ORIGINAL_TITLE" '$v | @uri')
             ENCODED_BODY=$(jq -rn --arg v "$PR_BODY_TEXT" '$v | @uri')
 
             CREATE_PR_URL="https://github.com/${UPSTREAM}/compare/master...${FORK_OWNER}:${FORK}:refs/heads/${BRANCH_NAME}?expand=1&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
 
             {
-              echo "### PR #${PR_NUM} Branch Ready"
+              echo "### PR #${PR_NUM} Clean Branch Ready"
               echo "- **Branch:** \`${BRANCH_NAME}\` on \`${FORK}\`"
-              echo "- **Pre-filled Title:** ${ORIGINAL_TITLE}"
+              echo "- **Commits included:** \`$(echo "$MY_COMMITS" | tr '\n' ' ')\`"
               echo "- **Create PR Link:** [Open Pull Request for #${PR_NUM}](${CREATE_PR_URL})"
               echo ""
             } >> "$GITHUB_STEP_SUMMARY"
-
-            echo "Branch pushed: ${BRANCH_NAME}"
-            echo "Create PR URL: ${CREATE_PR_URL}"
           done
