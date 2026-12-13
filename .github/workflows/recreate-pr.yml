@@ -51,17 +51,23 @@ jobs:
 
             git fetch "https://github.com/${UPSTREAM}.git" "+pull/${PR_NUM}/head:${PR_HEAD_REF}"
 
-            # Log all commits in the PR so you can see exact SHAs, authors, and subjects
-            gh pr view "$PR_NUM" --repo "$UPSTREAM" --json commits \
-              --jq '.commits[] | "\(.oid[0:7]) | parents=\(.parents | length) | authors=\([.authors[].login // .authors[].email] | join(",")) | \(.messageHeadline)"'
+            # Log all commits reachable from the PR head (including merges) for visibility
+            git log --oneline --graph "refs/remotes/upstream/master..${PR_HEAD_REF}" || true
 
-            # Take only the first non-merge, non-bot commit (your original commit before automation ran)
-            FIRST_COMMIT=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json commits \
-              --jq '[.commits[] | select((.parents | length) == 1 and ([.authors[].login // ""] | any(endswith("[bot]")) | not))][0].oid // ""')
+            # Get the first non-merge commit directly from Git history (skipping bot authors)
+            FIRST_COMMIT=$(git rev-list --no-merges --reverse \
+              --author='^((?!\[bot\]).)*$' --perl-regexp \
+              "refs/remotes/upstream/master..${PR_HEAD_REF}" | head -n 1 || true)
+
+            # Fallback: if Perl regex matched nothing, take the very first non-merge commit regardless of author
+            if [ -z "$FIRST_COMMIT" ]; then
+              FIRST_COMMIT=$(git rev-list --no-merges --reverse \
+                "refs/remotes/upstream/master..${PR_HEAD_REF}" | head -n 1 || true)
+            fi
 
             if [ -z "$FIRST_COMMIT" ]; then
-              echo "::error::No qualifying non-merge commit found in PR #${PR_NUM}."
-              exit 1
+              echo "::warning::Skipping PR #${PR_NUM}: no non-merge commits found ahead of upstream/master."
+              continue
             fi
 
             git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
@@ -85,7 +91,7 @@ jobs:
             {
               echo "### PR #${PR_NUM} Clean Branch Ready"
               echo "- **Branch:** \`${BRANCH_NAME}\` on \`${FORK}\`"
-              echo "- **Commit included:** \`${FIRST_COMMIT}\`"
+              echo "- **Commit included:** \`${FIRST_COMMIT}\` ($(git log -1 --format='%s' "$FIRST_COMMIT"))"
               echo "- **Create PR Link:** [Open Pull Request for #${PR_NUM}](${CREATE_PR_URL})"
               echo ""
             } >> "$GITHUB_STEP_SUMMARY"
