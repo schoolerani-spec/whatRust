@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       closed_pr_number:
-        description: 'Closed PR number(s) in karem505/whatRust (e.g., 123 or 123, 124)'
+        description: 'Closed PR number(s) in karem505/whatRust (e.g., 171 or 171, 172)'
         required: true
         type: string
 
@@ -41,20 +41,20 @@ jobs:
           for PR_NUM in $PR_LIST; do
             BRANCH_NAME="restore-pr-${PR_NUM}"
             echo "Fetching closed PR #${PR_NUM} from ${UPSTREAM}..."
-            
+
             git fetch "https://github.com/${UPSTREAM}.git" "pull/${PR_NUM}/head:${BRANCH_NAME}"
             git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
-            ORIGINAL_TITLE=$(gh pr view "${PR_NUM}" --repo "${UPSTREAM}" --json title --jq .title)
-            ORIGINAL_BODY=$(gh pr view "${PR_NUM}" --repo "${UPSTREAM}" --json body --jq .body)
+            ORIGINAL_TITLE=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json title --jq .title)
+            ORIGINAL_BODY=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json body --jq .body)
 
             gh pr create \
-              --repo "${UPSTREAM}" \
+              --repo "$UPSTREAM" \
               --base "master" \
               --head "${FORK_OWNER}:${BRANCH_NAME}" \
-              --title "${ORIGINAL_TITLE}" \
+              --title "$ORIGINAL_TITLE" \
               --body "Re-submitted version of closed PR #${PR_NUM}
 
-          ---
-          ${ORIGINAL_BODY}"
+---
+${ORIGINAL_BODY}"
           done
