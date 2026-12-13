@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch closed PRs, push branches, & open new PRs
+      - name: Fetch closed PRs & push restored branches
         env:
           GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
           RAW_PRS: ${{ inputs.closed_pr_number }}
@@ -32,8 +32,8 @@ jobs:
           FORK_OWNER="${{ github.repository_owner }}"
           REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${FORK}.git"
 
-          BODY_FILE="$(mktemp)"
-          trap 'rm -f "$BODY_FILE"' EXIT
+          git config user.name "${FORK_OWNER}"
+          git config user.email "${FORK_OWNER}@users.noreply.github.com"
 
           PR_LIST=$(printf '%s' "$RAW_PRS" | tr -cs '0-9' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' - || true)
           if [ -z "$PR_LIST" ]; then
@@ -41,25 +41,46 @@ jobs:
             exit 1
           fi
 
+          # Fetch latest upstream master so new branches start cleanly from current HEAD
+          git fetch "https://github.com/${UPSTREAM}.git" "master:refs/remotes/upstream/master"
+
           for PR_NUM in $PR_LIST; do
             BRANCH_NAME="restore-pr-${PR_NUM}"
+            PR_HEAD_REF="refs/pr-heads/${PR_NUM}"
             echo "Fetching closed PR #${PR_NUM} from ${UPSTREAM}..."
 
-            git fetch "https://github.com/${UPSTREAM}.git" "pull/${PR_NUM}/head:${BRANCH_NAME}"
+            git fetch "https://github.com/${UPSTREAM}.git" "+pull/${PR_NUM}/head:${PR_HEAD_REF}"
+
+            PR_COMMITS=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json commits --jq '.commits[].oid')
+            if [ -z "$PR_COMMITS" ]; then
+              echo "::error::No commits found for PR #${PR_NUM}."
+              exit 1
+            fi
+
+            git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
+            for COMMIT_SHA in $PR_COMMITS; do
+              git cherry-pick --allow-empty "$COMMIT_SHA"
+            done
+
             git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
             ORIGINAL_TITLE=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json title --jq '.title // ""')
             ORIGINAL_BODY=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json body --jq '.body // ""')
+            PR_BODY_TEXT=$(printf 'Re-submitted version of closed PR #%s\n\n---\n\n%s' "$PR_NUM" "$ORIGINAL_BODY")
+
+            ENCODED_TITLE=$(jq -rn --arg v "$ORIGINAL_TITLE" '$v | @uri')
+            ENCODED_BODY=$(jq -rn --arg v "$PR_BODY_TEXT" '$v | @uri')
+
+            CREATE_PR_URL="https://github.com/${UPSTREAM}/compare/master...${FORK_OWNER}:${FORK}:refs/heads/${BRANCH_NAME}?expand=1&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
 
             {
-              printf 'Re-submitted version of closed PR #%s\n\n---\n\n' "$PR_NUM"
-              printf '%s\n' "$ORIGINAL_BODY"
-            } > "$BODY_FILE"
+              echo "### PR #${PR_NUM} Branch Ready"
+              echo "- **Branch:** \`${BRANCH_NAME}\` on \`${FORK}\`"
+              echo "- **Pre-filled Title:** ${ORIGINAL_TITLE}"
+              echo "- **Create PR Link:** [Open Pull Request for #${PR_NUM}](${CREATE_PR_URL})"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
 
-            gh pr create \
-              --repo "$UPSTREAM" \
-              --base "master" \
-              --head "${FORK_OWNER}:${BRANCH_NAME}" \
-              --title "$ORIGINAL_TITLE" \
-              --body-file "$BODY_FILE"
+            echo "Branch pushed: ${BRANCH_NAME}"
+            echo "Create PR URL: ${CREATE_PR_URL}"
           done
