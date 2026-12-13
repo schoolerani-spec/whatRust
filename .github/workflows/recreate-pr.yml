@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Drop oldest (last) commit & cherry-pick remaining commits
+      - name: Cherry-pick only the top (newest) commit & push branch
         env:
           GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
           RAW_PRS: ${{ inputs.closed_pr_number }}
@@ -57,20 +57,18 @@ jobs:
             echo "All non-merge commits in PR #${PR_NUM} (newest first, oldest last):"
             echo "$NEWEST_FIRST"
 
-            # Drop the last line (the oldest commit), then reverse into chronological order for cherry-pick
-            REST_COMMITS=$(printf '%s\n' "$NEWEST_FIRST" | sed '$d' | tac | awk 'NF')
+            # Take ONLY the 1st (top/newest) commit
+            TOP_COMMIT=$(printf '%s\n' "$NEWEST_FIRST" | head -n 1 | awk 'NF')
 
-            if [ -z "$REST_COMMITS" ]; then
-              echo "::error::PR #${PR_NUM} had 1 or fewer non-merge commits; nothing left after dropping the oldest commit."
+            if [ -z "$TOP_COMMIT" ]; then
+              echo "::error::No non-merge commits found in PR #${PR_NUM}."
               exit 1
             fi
 
             git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
 
-            for SHA in $REST_COMMITS; do
-              echo "Cherry-picking commit: $SHA ($(git log -1 --format='%s' "$SHA"))"
-              git cherry-pick --allow-empty "$SHA"
-            done
+            echo "Cherry-picking ONLY top commit: $TOP_COMMIT ($(git log -1 --format='%s' "$TOP_COMMIT"))"
+            git cherry-pick --allow-empty "$TOP_COMMIT"
 
             git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
@@ -87,9 +85,9 @@ jobs:
             CREATE_PR_URL="https://github.com/${UPSTREAM}/compare/master...${FORK_OWNER}:${FORK}:refs/heads/${BRANCH_NAME}?expand=1&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
 
             {
-              echo "### PR #${PR_NUM} Branch Ready"
+              echo "### PR #${PR_NUM} Clean Branch Ready"
               echo "- **Branch:** \`${BRANCH_NAME}\` on \`${FORK}\`"
-              echo "- **Commits included (oldest dropped):** \`$(echo "$REST_COMMITS" | tr '\n' ' ')\`"
+              echo "- **Commit included (1st/top only):** \`${TOP_COMMIT}\` ($(git log -1 --format='%s' "$TOP_COMMIT"))"
               echo "- **Create PR Link:** [Open Pull Request for #${PR_NUM}](${CREATE_PR_URL})"
               echo ""
             } >> "$GITHUB_STEP_SUMMARY"
