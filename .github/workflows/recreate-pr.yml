@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Cherry-pick only the top (newest) commit & push branch
+      - name: Cherry-pick only the oldest commit & push branch
         env:
           GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
           RAW_PRS: ${{ inputs.closed_pr_number }}
@@ -57,20 +57,19 @@ jobs:
             echo "All non-merge commits in PR #${PR_NUM} (newest first, oldest last):"
             echo "$NEWEST_FIRST"
 
-            # Take ONLY the 1st (top/newest) commit
-            TOP_COMMIT=$(printf '%s\n' "$NEWEST_FIRST" | head -n 1 | awk 'NF')
+            # Take ONLY the oldest (last line) commit
+            OLDEST_COMMIT=$(printf '%s\n' "$NEWEST_FIRST" | tail -n 1 | awk 'NF')
 
-            if [ -z "$TOP_COMMIT" ]; then
+            if [ -z "$OLDEST_COMMIT" ]; then
               echo "::error::No non-merge commits found in PR #${PR_NUM}."
               exit 1
             fi
 
             git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
 
-            echo "Cherry-picking ONLY top commit: $TOP_COMMIT ($(git log -1 --format='%s' "$TOP_COMMIT"))"
-            if ! git cherry-pick --allow-empty "$TOP_COMMIT"; then
+            echo "Cherry-picking ONLY oldest commit: $OLDEST_COMMIT ($(git log -1 --format='%s' "$OLDEST_COMMIT"))"
+            if ! git cherry-pick --allow-empty "$OLDEST_COMMIT"; then
               echo "Conflict detected during cherry-pick; resolving by keeping incoming PR version (--theirs)..."
-              # For modify/delete conflicts (deleted in HEAD, modified in TOP_COMMIT), checkout --theirs restores the PR's file
               UNMERGED_FILES=$(git diff --name-only --diff-filter=U)
               if [ -z "$UNMERGED_FILES" ]; then
                 echo "::error::Cherry-pick failed without unmerged file entries."
@@ -104,4 +103,8 @@ jobs:
             {
               echo "### PR #${PR_NUM} Clean Branch Ready"
               echo "- **Branch:** \`${BRANCH_NAME}\` on \`${FORK}\`"
-              echo "- **Commit
+              echo "- **Commit included (oldest only):** \`${OLDEST_COMMIT}\` ($(git log -1 --format='%s' "$OLDEST_COMMIT"))"
+              echo "- **Create PR Link:** [Open Pull Request for #${PR_NUM}](${CREATE_PR_URL})"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
