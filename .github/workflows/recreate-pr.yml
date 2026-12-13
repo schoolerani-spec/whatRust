@@ -51,20 +51,22 @@ jobs:
 
             git fetch "https://github.com/${UPSTREAM}.git" "+pull/${PR_NUM}/head:${PR_HEAD_REF}"
 
-            # Keep ONLY non-merge commits authored by you (excludes bot & merge commits)
-            MY_COMMITS=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json commits \
-              --jq ".commits[] | select((.parents | length) == 1 and ([.authors[].login] | index(\"${FORK_OWNER}\"))) | .oid")
+            # Log all commits in the PR so you can see exact SHAs, authors, and subjects
+            gh pr view "$PR_NUM" --repo "$UPSTREAM" --json commits \
+              --jq '.commits[] | "\(.oid[0:7]) | parents=\(.parents | length) | authors=\([.authors[].login // .authors[].email] | join(",")) | \(.messageHeadline)"'
 
-            if [ -z "$MY_COMMITS" ]; then
-              echo "::error::No non-merge commits authored by ${FORK_OWNER} found in PR #${PR_NUM}."
+            # Take only the first non-merge, non-bot commit (your original commit before automation ran)
+            FIRST_COMMIT=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json commits \
+              --jq '[.commits[] | select((.parents | length) == 1 and ([.authors[].login // ""] | any(endswith("[bot]")) | not))][0].oid // ""')
+
+            if [ -z "$FIRST_COMMIT" ]; then
+              echo "::error::No qualifying non-merge commit found in PR #${PR_NUM}."
               exit 1
             fi
 
             git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
-            for SHA in $MY_COMMITS; do
-              echo "Cherry-picking your commit: $SHA"
-              git cherry-pick "$SHA"
-            done
+            echo "Cherry-picking your original commit: $FIRST_COMMIT"
+            git cherry-pick "$FIRST_COMMIT"
 
             git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
@@ -83,7 +85,7 @@ jobs:
             {
               echo "### PR #${PR_NUM} Clean Branch Ready"
               echo "- **Branch:** \`${BRANCH_NAME}\` on \`${FORK}\`"
-              echo "- **Commits included:** \`$(echo "$MY_COMMITS" | tr '\n' ' ')\`"
+              echo "- **Commit included:** \`${FIRST_COMMIT}\`"
               echo "- **Create PR Link:** [Open Pull Request for #${PR_NUM}](${CREATE_PR_URL})"
               echo ""
             } >> "$GITHUB_STEP_SUMMARY"
