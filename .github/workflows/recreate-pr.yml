@@ -32,6 +32,9 @@ jobs:
           FORK_OWNER="${{ github.repository_owner }}"
           REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${FORK}.git"
 
+          BODY_FILE="$(mktemp)"
+          trap 'rm -f "$BODY_FILE"' EXIT
+
           PR_LIST=$(printf '%s' "$RAW_PRS" | tr -cs '0-9' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' - || true)
           if [ -z "$PR_LIST" ]; then
             echo "::error::Please enter at least one valid PR number."
@@ -45,16 +48,18 @@ jobs:
             git fetch "https://github.com/${UPSTREAM}.git" "pull/${PR_NUM}/head:${BRANCH_NAME}"
             git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
-            ORIGINAL_TITLE=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json title --jq .title)
-            ORIGINAL_BODY=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json body --jq .body)
+            ORIGINAL_TITLE=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json title --jq '.title // ""')
+            ORIGINAL_BODY=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json body --jq '.body // ""')
+
+            {
+              printf 'Re-submitted version of closed PR #%s\n\n---\n\n' "$PR_NUM"
+              printf '%s\n' "$ORIGINAL_BODY"
+            } > "$BODY_FILE"
 
             gh pr create \
               --repo "$UPSTREAM" \
               --base "master" \
               --head "${FORK_OWNER}:${BRANCH_NAME}" \
               --title "$ORIGINAL_TITLE" \
-              --body "Re-submitted version of closed PR #${PR_NUM}
-
----
-${ORIGINAL_BODY}"
+              --body-file "$BODY_FILE"
           done
