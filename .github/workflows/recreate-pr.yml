@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch only your commits & push clean branch
+      - name: Drop oldest (last) commit & cherry-pick remaining commits
         env:
           GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
           RAW_PRS: ${{ inputs.closed_pr_number }}
@@ -47,32 +47,30 @@ jobs:
           for PR_NUM in $PR_LIST; do
             BRANCH_NAME="restore-pr-${PR_NUM}"
             PR_HEAD_REF="refs/pr-heads/${PR_NUM}"
-            echo "Inspecting commits for closed PR #${PR_NUM}..."
+            echo "Fetching closed PR #${PR_NUM} from ${UPSTREAM}..."
 
             git fetch "https://github.com/${UPSTREAM}.git" "+pull/${PR_NUM}/head:${PR_HEAD_REF}"
 
-            # Log all commits reachable from the PR head (including merges) for visibility
-            git log --oneline --graph "refs/remotes/upstream/master..${PR_HEAD_REF}" || true
+            # Default rev-list order is newest first, oldest last
+            NEWEST_FIRST=$(git rev-list --no-merges "refs/remotes/upstream/master..${PR_HEAD_REF}" || true)
 
-            # Get the first non-merge commit directly from Git history (skipping bot authors)
-            FIRST_COMMIT=$(git rev-list --no-merges --reverse \
-              --author='^((?!\[bot\]).)*$' --perl-regexp \
-              "refs/remotes/upstream/master..${PR_HEAD_REF}" | head -n 1 || true)
+            echo "All non-merge commits in PR #${PR_NUM} (newest first, oldest last):"
+            echo "$NEWEST_FIRST"
 
-            # Fallback: if Perl regex matched nothing, take the very first non-merge commit regardless of author
-            if [ -z "$FIRST_COMMIT" ]; then
-              FIRST_COMMIT=$(git rev-list --no-merges --reverse \
-                "refs/remotes/upstream/master..${PR_HEAD_REF}" | head -n 1 || true)
-            fi
+            # Drop the last line (the oldest commit), then reverse into chronological order for cherry-pick
+            REST_COMMITS=$(printf '%s\n' "$NEWEST_FIRST" | sed '$d' | tac | awk 'NF')
 
-            if [ -z "$FIRST_COMMIT" ]; then
-              echo "::warning::Skipping PR #${PR_NUM}: no non-merge commits found ahead of upstream/master."
-              continue
+            if [ -z "$REST_COMMITS" ]; then
+              echo "::error::PR #${PR_NUM} had 1 or fewer non-merge commits; nothing left after dropping the oldest commit."
+              exit 1
             fi
 
             git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
-            echo "Cherry-picking your original commit: $FIRST_COMMIT"
-            git cherry-pick "$FIRST_COMMIT"
+
+            for SHA in $REST_COMMITS; do
+              echo "Cherry-picking commit: $SHA ($(git log -1 --format='%s' "$SHA"))"
+              git cherry-pick --allow-empty "$SHA"
+            done
 
             git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
@@ -89,9 +87,9 @@ jobs:
             CREATE_PR_URL="https://github.com/${UPSTREAM}/compare/master...${FORK_OWNER}:${FORK}:refs/heads/${BRANCH_NAME}?expand=1&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
 
             {
-              echo "### PR #${PR_NUM} Clean Branch Ready"
+              echo "### PR #${PR_NUM} Branch Ready"
               echo "- **Branch:** \`${BRANCH_NAME}\` on \`${FORK}\`"
-              echo "- **Commit included:** \`${FIRST_COMMIT}\` ($(git log -1 --format='%s' "$FIRST_COMMIT"))"
+              echo "- **Commits included (oldest dropped):** \`$(echo "$REST_COMMITS" | tr '\n' ' ')\`"
               echo "- **Create PR Link:** [Open Pull Request for #${PR_NUM}](${CREATE_PR_URL})"
               echo ""
             } >> "$GITHUB_STEP_SUMMARY"
