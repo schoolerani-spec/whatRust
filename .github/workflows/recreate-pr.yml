@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Fetch closed PRs & push restored branches
+      - name: Fetch closed PRs & push single-commit branches
         env:
           GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
           RAW_PRS: ${{ inputs.closed_pr_number }}
@@ -35,39 +35,40 @@ jobs:
           git config user.name "${FORK_OWNER}"
           git config user.email "${FORK_OWNER}@users.noreply.github.com"
 
+          DIFF_FILE="$(mktemp)"
+          trap 'rm -f "$DIFF_FILE"' EXIT
+
           PR_LIST=$(printf '%s' "$RAW_PRS" | tr -cs '0-9' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' - || true)
           if [ -z "$PR_LIST" ]; then
             echo "::error::Please enter at least one valid PR number."
             exit 1
           fi
 
-          # Fetch latest upstream master so new branches start cleanly from current HEAD
           git fetch "https://github.com/${UPSTREAM}.git" "master:refs/remotes/upstream/master"
 
           for PR_NUM in $PR_LIST; do
             BRANCH_NAME="restore-pr-${PR_NUM}"
-            PR_HEAD_REF="refs/pr-heads/${PR_NUM}"
-            echo "Fetching closed PR #${PR_NUM} from ${UPSTREAM}..."
-
-            git fetch "https://github.com/${UPSTREAM}.git" "+pull/${PR_NUM}/head:${PR_HEAD_REF}"
-
-            PR_COMMITS=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json commits --jq '.commits[].oid')
-            if [ -z "$PR_COMMITS" ]; then
-              echo "::error::No commits found for PR #${PR_NUM}."
-              exit 1
-            fi
-
-            git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
-            for COMMIT_SHA in $PR_COMMITS; do
-              git cherry-pick --allow-empty "$COMMIT_SHA"
-            done
-
-            git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
+            echo "Fetching diff for closed PR #${PR_NUM} from ${UPSTREAM}..."
 
             ORIGINAL_TITLE=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json title --jq '.title // ""')
             ORIGINAL_BODY=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json body --jq '.body // ""')
-            PR_BODY_TEXT=$(printf 'Re-submitted version of closed PR #%s\n\n---\n\n%s' "$PR_NUM" "$ORIGINAL_BODY")
 
+            # Fetch only the exact unified diff of the PR (excludes all merge/base history)
+            gh pr diff "$PR_NUM" --repo "$UPSTREAM" > "$DIFF_FILE"
+            if [ ! -s "$DIFF_FILE" ]; then
+              echo "::error::PR #${PR_NUM} has an empty diff."
+              exit 1
+            fi
+
+            # Create a fresh branch on latest upstream/master with a single clean commit
+            git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
+            git apply --3way "$DIFF_FILE"
+            git add -A
+            git commit -m "$ORIGINAL_TITLE"
+
+            git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
+
+            PR_BODY_TEXT=$(printf 'Re-submitted version of closed PR #%s\n\n---\n\n%s' "$PR_NUM" "$ORIGINAL_BODY")
             ENCODED_TITLE=$(jq -rn --arg v "$ORIGINAL_TITLE" '$v | @uri')
             ENCODED_BODY=$(jq -rn --arg v "$PR_BODY_TEXT" '$v | @uri')
 
