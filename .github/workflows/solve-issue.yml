@@ -141,6 +141,7 @@ jobs:
       - name: Solve Issues with OpenCode & Push Branches
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          WORKFLOW_PAT: ${{ secrets.WORKFLOW_PAT }}
           CI: "true"
           RAW_ISSUES: ${{ inputs.issue_numbers }}
           EXTRA_NOTE: ${{ inputs.extra_instructions }}
@@ -174,7 +175,14 @@ jobs:
             exit 1
           fi
 
-          REMOTE_URL="https://x-access-token:${GH_TOKEN}@github.com/${FORK}.git"
+          if [ -n "${WORKFLOW_PAT:-}" ]; then
+            PUSH_TOKEN="$WORKFLOW_PAT"
+            TOKEN_MODE="WORKFLOW_PAT (workflow edits allowed)"
+          else
+            PUSH_TOKEN="$GH_TOKEN"
+            TOKEN_MODE="GITHUB_TOKEN (.github/workflows/* auto-protected)"
+          fi
+          REMOTE_URL="https://x-access-token:${PUSH_TOKEN}@github.com/${FORK}.git"
 
           TARGET_BRANCHES=""
           if [ "${IMPROVE_EXISTING}" = "true" ]; then
@@ -214,6 +222,7 @@ jobs:
             echo "- **Issues queued:** \`${ISSUE_LIST}\`"
             echo "- **Cargo manifest:** \`${CARGO_PATH}\`"
             echo "- **Models (max 2 × ${TIMEOUT_MINS}m):** \`${FREE_MODELS}\`"
+            echo "- **Push auth:** \`${TOKEN_MODE}\`"
             echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${TARGET_BRANCHES:+ (\`${TARGET_BRANCHES}\`)}"
             echo "- **Test verification:** \`${RUN_TESTS}\`"
             echo ""
@@ -322,6 +331,11 @@ jobs:
 
               ISSUE_SNAPSHOT=$(jq -c '{issue, state, title, body, comments, cargo_manifest, candidate_code_hits, tauri_commands}' "$ISSUE_FILE")
 
+              WORKFLOW_GUARD_NOTE=""
+              if [ -z "${WORKFLOW_PAT:-}" ]; then
+                WORKFLOW_GUARD_NOTE="5. Do NOT create or edit files inside .github/workflows/."
+              fi
+
               if [ "$IMPROVING_MODE" -eq 1 ]; then
                 PROMPT_TEXT=$(printf '%s\n' \
                   "Improve and refine the existing fix on branch '${BRANCH}' for upstream issue #${ISSUE_NUM} in ${UPSTREAM}." \
@@ -336,7 +350,8 @@ jobs:
                   "1. Turn 1 -> Inspect the modified files in the existing branch diff and any related candidate_code_hits." \
                   "2. Turn 2 -> Apply clean, targeted improvements directly to the target Rust/frontend file(s). Never exit with 0 new edits." \
                   "3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is ${CARGO_PATH}. For #[cfg(target_os = \"macos\")] or #[cfg(target_os = \"windows\")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux." \
-                  "4. Verification: run \`cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests\` (and targeted \`cargo test --manifest-path ${CARGO_PATH} <test_name>\`) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo.")
+                  "4. Verification: run \`cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests\` (and targeted \`cargo test --manifest-path ${CARGO_PATH} <test_name>\`) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo." \
+                  "${WORKFLOW_GUARD_NOTE}")
               else
                 PROMPT_TEXT=$(printf '%s\n' \
                   "Resolve upstream issue #${ISSUE_NUM} in ${UPSTREAM} immediately and surgically." \
@@ -347,7 +362,8 @@ jobs:
                   "1. Turn 1 -> Open the exact file(s) shown in candidate_code_hits / tauri_commands (full repo_files list is also at ${ISSUE_FILE} if needed)." \
                   "2. Turn 2 -> Apply a minimal, focused edit directly to the target Rust/frontend file(s). Never exit with 0 edits unless the issue is 100% already solved on master (if so, output 'ALREADY_FIXED: <file>:<line>')." \
                   "3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is ${CARGO_PATH}. For #[cfg(target_os = \"macos\")] or #[cfg(target_os = \"windows\")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux. Add unit tests for shared logic where helpful." \
-                  "4. Verification: run \`cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests\` (and targeted \`cargo test --manifest-path ${CARGO_PATH} <test_name>\`) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo.")
+                  "4. Verification: run \`cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests\` (and targeted \`cargo test --manifest-path ${CARGO_PATH} <test_name>\`) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo." \
+                  "${WORKFLOW_GUARD_NOTE}")
               fi
 
               if [ -n "$EXTRA_NOTE" ]; then
@@ -371,6 +387,11 @@ jobs:
 
                 timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
                 cat "$LOG_FILE"
+
+                if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
+                  git checkout "$BASE_REF" -- .github/workflows 2>/dev/null || true
+                  git clean -fd .github/workflows 2>/dev/null || true
+                fi
 
                 REAL_CHANGES=$(git status --porcelain | grep -vE '^\?\? \.' || true)
 
@@ -423,6 +444,11 @@ jobs:
                 CLEAN_NOTES=$(printf '%s' "${ATTEMPT_NOTES%; }" | tr '|' '/')
                 echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} (${ISSUE_STATE}) | Failed on \`${BRANCH}\` (${CLEAN_NOTES}) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                 continue
+              fi
+
+              if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
+                git checkout "$BASE_REF" -- .github/workflows 2>/dev/null || true
+                git clean -fd .github/workflows 2>/dev/null || true
               fi
 
               git add -A
