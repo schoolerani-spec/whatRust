@@ -21,7 +21,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Cherry-pick only the oldest commit & push branch
+      - name: Fetch closed PRs, cherry-pick all PR commits, & push branch
         env:
           GH_TOKEN: ${{ secrets.UPSTREAM_PAT }}
           RAW_PRS: ${{ inputs.closed_pr_number }}
@@ -41,7 +41,7 @@ jobs:
             exit 1
           fi
 
-          # Always start from the freshest upstream master
+          # Fetch latest upstream master so new branches start cleanly from current HEAD
           git fetch "https://github.com/${UPSTREAM}.git" "master:refs/remotes/upstream/master"
 
           for PR_NUM in $PR_LIST; do
@@ -51,49 +51,23 @@ jobs:
 
             git fetch "https://github.com/${UPSTREAM}.git" "+pull/${PR_NUM}/head:${PR_HEAD_REF}"
 
-            # Default rev-list order is newest first, oldest last
-            NEWEST_FIRST=$(git rev-list --no-merges "refs/remotes/upstream/master..${PR_HEAD_REF}" || true)
-
-            echo "All non-merge commits in PR #${PR_NUM} (newest first, oldest last):"
-            echo "$NEWEST_FIRST"
-
-            # Take ONLY the oldest (last line) commit
-            OLDEST_COMMIT=$(printf '%s\n' "$NEWEST_FIRST" | tail -n 1 | awk 'NF')
-
-            if [ -z "$OLDEST_COMMIT" ]; then
-              echo "::error::No non-merge commits found in PR #${PR_NUM}."
+            PR_COMMITS=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json commits --jq '.commits[].oid')
+            if [ -z "$PR_COMMITS" ]; then
+              echo "::error::No commits found for PR #${PR_NUM}."
               exit 1
             fi
 
             git checkout -B "$BRANCH_NAME" "refs/remotes/upstream/master"
-
-            echo "Cherry-picking ONLY oldest commit: $OLDEST_COMMIT ($(git log -1 --format='%s' "$OLDEST_COMMIT"))"
-            if ! git cherry-pick --allow-empty "$OLDEST_COMMIT"; then
-              echo "Conflict detected during cherry-pick; resolving by keeping incoming PR version (--theirs)..."
-              UNMERGED_FILES=$(git diff --name-only --diff-filter=U)
-              if [ -z "$UNMERGED_FILES" ]; then
-                echo "::error::Cherry-pick failed without unmerged file entries."
-                exit 1
-              fi
-
-              while IFS= read -r FILE; do
-                [ -z "$FILE" ] && continue
-                echo "Resolving conflict in: $FILE (keeping PR commit version)"
-                git checkout --theirs -- "$FILE"
-                git add -- "$FILE"
-              done <<< "$UNMERGED_FILES"
-
-              GIT_EDITOR=true git cherry-pick --continue
-            fi
+            for COMMIT_SHA in $PR_COMMITS; do
+              echo "Cherry-picking commit: $COMMIT_SHA"
+              git cherry-pick --allow-empty "$COMMIT_SHA"
+            done
 
             git push "$REMOTE_URL" "${BRANCH_NAME}:${BRANCH_NAME}" --force
 
             ORIGINAL_TITLE=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json title --jq '.title // ""')
             ORIGINAL_BODY=$(gh pr view "$PR_NUM" --repo "$UPSTREAM" --json body --jq '.body // ""')
-
-            # Neutralize "Closes/Fixes/Resolves #N" so upstream issue-solver automation does not re-trigger
-            SAFE_BODY=$(printf '%s' "$ORIGINAL_BODY" | sed -E 's/\b(close[sd]?|fix(e[sd])?|resolve[sd]?)[[:space:]]+#([0-9]+)/ref #\3/gi')
-            PR_BODY_TEXT=$(printf 'Re-submitted version of PR #%s\n\n---\n\n%s' "$PR_NUM" "$SAFE_BODY")
+            PR_BODY_TEXT=$(printf 'Re-submitted version of closed PR #%s\n\n---\n\n%s' "$PR_NUM" "$ORIGINAL_BODY")
 
             ENCODED_TITLE=$(jq -rn --arg v "$ORIGINAL_TITLE" '$v | @uri')
             ENCODED_BODY=$(jq -rn --arg v "$PR_BODY_TEXT" '$v | @uri')
@@ -101,10 +75,13 @@ jobs:
             CREATE_PR_URL="https://github.com/${UPSTREAM}/compare/master...${FORK_OWNER}:${FORK}:refs/heads/${BRANCH_NAME}?expand=1&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
 
             {
-              echo "### PR #${PR_NUM} Clean Branch Ready"
+              echo "### PR #${PR_NUM} Branch Ready"
               echo "- **Branch:** \`${BRANCH_NAME}\` on \`${FORK}\`"
-              echo "- **Commit included (oldest only):** \`${OLDEST_COMMIT}\` ($(git log -1 --format='%s' "$OLDEST_COMMIT"))"
+              echo "- **Commits included:** \`$(echo "$PR_COMMITS" | tr '\n' ' ')\`"
               echo "- **Create PR Link:** [Open Pull Request for #${PR_NUM}](${CREATE_PR_URL})"
               echo ""
             } >> "$GITHUB_STEP_SUMMARY"
+
+            echo "Branch pushed: ${BRANCH_NAME}"
+            echo "Create PR URL: ${CREATE_PR_URL}"
           done
