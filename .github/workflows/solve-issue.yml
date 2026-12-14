@@ -155,13 +155,13 @@ jobs:
           UPSTREAM="karem505/whatRust"
           FORK="${{ github.repository }}"
 
-          ISSUE_LIST=$(printf '%s' "$RAW_ISSUES" | tr -cs '0-9' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' - || true)
+          ISSUE_LIST=$(printf '\%s' "$RAW_ISSUES" | tr -cs '0-9' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' - || true)
           if [ -z "$ISSUE_LIST" ]; then
             echo "::error::No valid numeric issue numbers provided in issue_numbers."
             exit 1
           fi
 
-          TIMEOUT_MINS=$(printf '%s' "$RAW_TIMEOUT" | tr -cd '0-9')
+          TIMEOUT_MINS=$(printf '\%s' "$RAW_TIMEOUT" | tr -cd '0-9')
           [ -z "$TIMEOUT_MINS" ] && TIMEOUT_MINS=6
           [ "$TIMEOUT_MINS" -lt 2 ] && TIMEOUT_MINS=2
           [ "$TIMEOUT_MINS" -gt 20 ] && TIMEOUT_MINS=20
@@ -184,18 +184,16 @@ jobs:
           fi
           REMOTE_URL="https://x-access-token:${PUSH_TOKEN}@github.com/${FORK}.git"
 
-          TARGET_BRANCHES=""
+          ALL_FORK_BRANCHES=""
+          EXPLICIT_TARGETS=""
           if [ "${IMPROVE_EXISTING}" = "true" ]; then
-            CLEAN_TARGETS=$(printf '%s' "$RAW_TARGET_BRANCH" | tr ',' ' ' | tr -s ' ' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
-            if [ -n "$CLEAN_TARGETS" ]; then
-              TARGET_BRANCHES="$CLEAN_TARGETS"
-            else
-              TARGET_BRANCHES=$(git ls-remote --heads "$REMOTE_URL" \
-                | awk '{sub(/^refs\/heads\//, "", $2); print $2}' \
-                | grep -Ev '^(master|main)$' \
+            EXPLICIT_TARGETS=$(printf '%s' "$RAW_TARGET_BRANCH" \vert{} tr ',' ' ' \vert{} tr -s ' ' \vert{} sed -E 's/^[[:space:]]+\vert{}[[:space:]]+$//g')
+            if [ -z "$EXPLICIT_TARGETS" ]; then
+              ALL_FORK_BRANCHES=$(git ls-remote --heads "$REMOTE_URL" \
+                | awk '{sub(/^refs\/heads\//, "", $2); print $2}' \ \vert{} grep -Ev '^(master\vert{}main)$' \
                 | awk 'NF && !seen[$0]++' \
                 | paste -sd ' ' - || true)
-              if [ -z "$TARGET_BRANCHES" ]; then
+              if [ -z "$ALL_FORK_BRANCHES" ]; then
                 echo "::error::improve_existing_branch is enabled and target_branch is blank, but no non-master branches were found on ${FORK}."
                 exit 1
               fi
@@ -205,13 +203,13 @@ jobs:
           npm install -g opencode-ai@latest
           opencode models --refresh >/dev/null 2>&1 || true
 
-          ALL_FREE=$(opencode models opencode 2>/dev/null | grep -E '\-free$' || true)
+          ALL_FREE=$(opencode models opencode 2>/dev/null \vert{} grep -E '\-free$' || true)
           DEEPSEEK_FREE=$(echo "$ALL_FREE" | grep -i 'deepseek' | head -n 1 || true)
           HY_FREE=$(echo "$ALL_FREE" | grep -i 'hy4' | head -n 1 || true)
-          OTHER_FREE=$(echo "$ALL_FREE" | grep -Ev 'deepseek|hy4|jev' | head -n 1 || true)
+          OTHER_FREE=$(echo "$ALL_FREE" | grep -Ev 'deepseek|hy4|jev' | head -n 2 || true)
 
           if [ -n "$ALL_FREE" ]; then
-            FREE_MODELS=$(printf "%s\n%s\n%s\n" "$DEEPSEEK_FREE" "$HY_FREE" "$OTHER_FREE" | awk 'NF && !seen[$0]++' | head -n 2 | paste -sd ' ' -)
+            FREE_MODELS=$(printf "\%s\n\%s\n\%s\n" "$DEEPSEEK_FREE" "$HY_FREE" "$OTHER_FREE" | awk 'NF && !seen[$0]++' | head -n 3 | paste -sd ' ' -)
           else
             FREE_MODELS="opencode/deepseek-v4.1-flash-free opencode/hy4-flash-free"
           fi
@@ -220,10 +218,9 @@ jobs:
             echo "## Upstream Issue Solver Report"
             echo ""
             echo "- **Issues queued:** \`${ISSUE_LIST}\`"
-            echo "- **Cargo manifest:** \`${CARGO_PATH}\`"
-            echo "- **Models (max 2 × ${TIMEOUT_MINS}m):** \`${FREE_MODELS}\`"
+            echo "- **Cargo manifest:** \`${CARGO_PATH}\`" echo "- **Models (max 3 × ${TIMEOUT_MINS}m):** \`${FREE_MODELS}\`"
             echo "- **Push auth:** \`${TOKEN_MODE}\`"
-            echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${TARGET_BRANCHES:+ (\`${TARGET_BRANCHES}\`)}"
+            echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${EXPLICIT_TARGETS:+ (\`${EXPLICIT_TARGETS}\`)}${ALL_FORK_BRANCHES:+ (auto-discovered: \`${ALL_FORK_BRANCHES}\`)}"
             echo "- **Test verification:** \`${RUN_TESTS}\`"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
@@ -234,14 +231,25 @@ jobs:
           FAILED=""
 
           for ISSUE_NUM in $ISSUE_LIST; do
+            AUTO_DISCOVERED=0
             if [ "${IMPROVE_EXISTING}" = "true" ]; then
-              BRANCH_CANDIDATES="$TARGET_BRANCHES"
+              if [ -n "$EXPLICIT_TARGETS" ]; then
+                BRANCH_CANDIDATES="$EXPLICIT_TARGETS"
+              else
+                AUTO_DISCOVERED=1
+                MATCHED_BRANCHES=$(printf '\%s\n'$ALL_FORK_BRANCHES | grep -E "(^|[^0-9])${ISSUE_NUM}([^0-9]\vert{}$)" | paste -sd ' ' - || true)
+                if [ -n "$MATCHED_BRANCHES" ]; then
+                  BRANCH_CANDIDATES="$MATCHED_BRANCHES"
+                else
+                  BRANCH_CANDIDATES="$ALL_FORK_BRANCHES"
+                fi
+              fi
             else
               BRANCH_CANDIDATES="fix-issue-${ISSUE_NUM}"
             fi
 
             for BRANCH in $BRANCH_CANDIDATES; do
-              SAFE_BRANCH_ID=$(printf '%s' "$BRANCH" | tr '/:' '__')
+              SAFE_BRANCH_ID=$(printf '\%s' "$BRANCH" | tr '/:' '__')
               ISSUE_FILE="/tmp/opencode-issue-${ISSUE_NUM}-${SAFE_BRANCH_ID}.json"
               LOG_FILE="/tmp/opencode-log-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               UPSTREAM_URL="https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}"
@@ -262,7 +270,7 @@ jobs:
               fi
 
               if [ "$BRANCH_EXISTS" -eq 1 ] && [ "${IMPROVE_EXISTING}" != "true" ] && [ "${SKIP_EXISTING}" = "true" ]; then
-                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Existing branch* | Skipped | - | - | [View Diff](${DIFF_URL}) | [Create PR](${PR_BASE_URL}) |" >> "$GITHUB_STEP_SUMMARY"
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) \vert{} *Existing branch* \vert{} Skipped \vert{} - \vert{} - \vert{} [View Diff](${DIFF_URL}) | [Create PR](${PR_BASE_URL}) \vert{}" >> "$GITHUB_STEP_SUMMARY"
                 SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}"
                 continue
               fi
@@ -348,147 +356,6 @@ jobs:
                   "" \
                   "EXECUTION PROTOCOL (SPEED & ACCURACY):" \
                   "1. Turn 1 -> Inspect the modified files in the existing branch diff and any related candidate_code_hits." \
-                  "2. Turn 2 -> Apply clean, targeted improvements directly to the target Rust/frontend file(s). Never exit with 0 new edits." \
+                  "2. Turn 2 -> Apply clean, targeted improvements directly to the target Rust/frontend file(s) using your file-editing tool. Never exit with 0 new edits." \
                   "3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is ${CARGO_PATH}. For #[cfg(target_os = \"macos\")] or #[cfg(target_os = \"windows\")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux." \
-                  "4. Verification: run \`cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests\` (and targeted \`cargo test --manifest-path ${CARGO_PATH} <test_name>\`) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo." \
-                  "${WORKFLOW_GUARD_NOTE}")
-              else
-                PROMPT_TEXT=$(printf '%s\n' \
-                  "Resolve upstream issue #${ISSUE_NUM} in ${UPSTREAM} immediately and surgically." \
-                  "FULL CONTEXT (already fetched—do NOT run directory listings or broad searches first):" \
-                  "${ISSUE_SNAPSHOT}" \
-                  "" \
-                  "EXECUTION PROTOCOL (SPEED & ACCURACY):" \
-                  "1. Turn 1 -> Open the exact file(s) shown in candidate_code_hits / tauri_commands (full repo_files list is also at ${ISSUE_FILE} if needed)." \
-                  "2. Turn 2 -> Apply a minimal, focused edit directly to the target Rust/frontend file(s). Never exit with 0 edits unless the issue is 100% already solved on master (if so, output 'ALREADY_FIXED: <file>:<line>')." \
-                  "3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is ${CARGO_PATH}. For #[cfg(target_os = \"macos\")] or #[cfg(target_os = \"windows\")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux. Add unit tests for shared logic where helpful." \
-                  "4. Verification: run \`cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests\` (and targeted \`cargo test --manifest-path ${CARGO_PATH} <test_name>\`) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo." \
-                  "${WORKFLOW_GUARD_NOTE}")
-              fi
-
-              if [ -n "$EXTRA_NOTE" ]; then
-                PROMPT_TEXT=$(printf '%s\n\nEXTRA GUIDANCE:\n%s\n' "$PROMPT_TEXT" "$EXTRA_NOTE")
-              fi
-
-              SOLVED=0
-              USED_MODEL="-"
-              ATTEMPT_NOTES=""
-              PREV_FAILURE=""
-
-              for model in $FREE_MODELS; do
-                SHORT_MODEL="${model#opencode/}"
-                EXIT_CODE=0
-                : > "$LOG_FILE"
-
-                CURRENT_PROMPT="$PROMPT_TEXT"
-                if [ -n "$PREV_FAILURE" ]; then
-                  CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS MODEL ATTEMPT FAILED (%s) — avoid repeating that mistake and apply a working patch directly.\n' "$PROMPT_TEXT" "$PREV_FAILURE")
-                fi
-
-                timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
-                cat "$LOG_FILE"
-
-                if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
-                  git checkout "$BASE_REF" -- .github/workflows 2>/dev/null || true
-                  git clean -fd .github/workflows 2>/dev/null || true
-                fi
-
-                REAL_CHANGES=$(git status --porcelain | grep -vE '^\?\? \.' || true)
-
-                if [ -n "$REAL_CHANGES" ]; then
-                  if printf '%s\n' "$REAL_CHANGES" | grep -qE ' (src/|index\.html|package\.json)' && [ -f "package.json" ] && jq -e '.scripts.build' package.json >/dev/null 2>&1; then
-                    if [ -f "bun.lockb" ] || [ -f "bun.lock" ]; then
-                      bun run build >/dev/null 2>&1 || true
-                    elif [ -f "pnpm-lock.yaml" ]; then
-                      pnpm build >/dev/null 2>&1 || true
-                    elif [ -f "yarn.lock" ]; then
-                      yarn build >/dev/null 2>&1 || true
-                    else
-                      npm run build >/dev/null 2>&1 || true
-                    fi
-                  fi
-
-                  CHECK_ERR=""
-                  if CHECK_OUT=$(cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests 2>&1); then
-                    if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
-                      SOLVED=1
-                      USED_MODEL="$model"
-                      break
-                    else
-                      TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
-                      PREV_FAILURE="${SHORT_MODEL} failed cargo test: ${TEST_SNIPPET}"
-                      ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: cargo test failed; "
-                    fi
-                  else
-                    CHECK_ERR=$(printf '%s' "$CHECK_OUT" | grep -E '^error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
-                    PREV_FAILURE="${SHORT_MODEL} failed cargo check: ${CHECK_ERR}"
-                    ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: cargo check failed (${CHECK_ERR}); "
-                  fi
-                elif [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ]; then
-                  PREV_FAILURE="${SHORT_MODEL} timed out before editing files—skip exploration and edit immediately"
-                  ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: timed out before editing; "
-                else
-                  MODEL_REASON=$(tr '\r\n' ' ' < "$LOG_FILE" | sed -E 's/\x1b\[[0-9;]*m//g' | tr -s ' ' | tail -c 140 | tr '|' '/')
-                  PREV_FAILURE="${SHORT_MODEL} exited with 0 edits (${MODEL_REASON})"
-                  ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: 0 edits (${MODEL_REASON:-no output}); "
-                fi
-
-                git reset --hard "$BASE_REF"
-                git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
-              done
-
-              rm -f "$ISSUE_FILE" "$LOG_FILE"
-
-              if [ "$SOLVED" -ne 1 ]; then
-                FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
-                CLEAN_NOTES=$(printf '%s' "${ATTEMPT_NOTES%; }" | tr '|' '/')
-                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} (${ISSUE_STATE}) | Failed on \`${BRANCH}\` (${CLEAN_NOTES}) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
-                continue
-              fi
-
-              if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
-                git checkout "$BASE_REF" -- .github/workflows 2>/dev/null || true
-                git clean -fd .github/workflows 2>/dev/null || true
-              fi
-
-              git add -A
-              FILE_COUNT=$(git diff --name-only refs/upstream/master | wc -l | tr -d ' ')
-              CHANGED_FILES=$(git diff --name-only refs/upstream/master | head -n 15 | sed 's/^/- /')
-              if [ "$FILE_COUNT" -gt 15 ]; then
-                CHANGED_FILES=$(printf '%s\n- ...and %s more file(s)' "$CHANGED_FILES" "$((FILE_COUNT - 15))")
-              fi
-
-              VERIFY_NOTE="Verified with cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests"
-              if [ "${RUN_TESTS}" = "true" ]; then
-                VERIFY_NOTE="${VERIFY_NOTE} and cargo test --manifest-path ${CARGO_PATH} --lib --bins --tests"
-              fi
-
-              RAW_PR_TITLE="Fix #${ISSUE_NUM}: ${ISSUE_TITLE}"
-              if [ "${#RAW_PR_TITLE}" -gt 70 ]; then
-                PR_TITLE=$(printf '%s' "${RAW_PR_TITLE:0:67}" | sed 's/ [^ ]*$//')
-              else
-                PR_TITLE="$RAW_PR_TITLE"
-              fi
-
-              PR_BODY=$(printf "## Summary\n- Fixes %s#%s (%s)\n\n## Changed Files\n%s\n\n## Verification\n- %s." "$UPSTREAM" "$ISSUE_NUM" "$ISSUE_TITLE" "$CHANGED_FILES" "$VERIFY_NOTE")
-
-              git commit -m "$PR_TITLE" -m "$PR_BODY"
-              git push -u "$REMOTE_URL" "$BRANCH" --force
-
-              ENCODED_TITLE=$(jq -rn --arg v "$PR_TITLE" '$v|@uri')
-              ENCODED_BODY=$(jq -rn --arg v "$PR_BODY" '$v|@uri')
-              PR_URL="${PR_BASE_URL}&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
-
-              STATUS_LABEL="Fixed"
-              if [ "$IMPROVING_MODE" -eq 1 ]; then
-                STATUS_LABEL="Improved (\`${BRANCH}\`)"
-              fi
-
-              echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | ${STATUS_LABEL} | \`${USED_MODEL}\` | ${FILE_COUNT} file(s) | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$GITHUB_STEP_SUMMARY"
-              SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}(${BRANCH})"
-            done
-          done
-
-          echo "Succeeded:${SUCCEEDED:- none}"
-          echo "Failed:${FAILED:- none}"
-          [ -n "$SUCCEEDED" ] || exit 1
+                  "4. Verification: run \`cargo check --manifest-path ${CARGO_PATH} --lib
