@@ -355,17 +355,13 @@ jobs:
               if [ "$IMPROVING_MODE" -eq 1 ]; then
                 {
                   printf 'Improve and refine the existing fix on branch %s for upstream issue #%s in %s.\n' "$BRANCH" "$ISSUE_NUM" "$UPSTREAM"
-                  cat <<'EOF'
-IMPORTANT: This branch ALREADY contains an initial implementation. Review the existing diff below and improve/complete/fix it according to the issue description, comments, and any extra guidance—do NOT discard valid existing work unless required.
-EXISTING BRANCH DIFF AGAINST UPSTREAM MASTER:
-EOF
+                  printf '%s\n' 'IMPORTANT: This branch ALREADY contains an initial implementation. Review the existing diff below and improve/complete/fix it according to the issue description, comments, and any extra guidance—do NOT discard valid existing work unless required.'
+                  printf '%s\n' 'EXISTING BRANCH DIFF AGAINST UPSTREAM MASTER:'
                   cat "$DIFF_FILE"
                   printf '\n\nFULL ISSUE CONTEXT:\n%s\n\n' "$ISSUE_SNAPSHOT"
-                  cat <<'EOF'
-EXECUTION PROTOCOL (SPEED & ACCURACY):
-1. Turn 1 -> Inspect the modified files in the existing branch diff and any related candidate_code_hits.
-2. Turn 2 -> Apply clean, targeted improvements directly to the target Rust/frontend file(s) using your file-editing tool. Never exit with 0 new edits.
-EOF
+                  printf '%s\n' 'EXECUTION PROTOCOL (SPEED & ACCURACY):'
+                  printf '%s\n' '1. Turn 1 -> Inspect the modified files in the existing branch diff and any related candidate_code_hits.'
+                  printf '%s\n' '2. Turn 2 -> Apply clean, targeted improvements directly to the target Rust/frontend file(s) using your file-editing tool. Never exit with 0 new edits.'
                   printf '3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is %s. For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux.\n' "$CARGO_PATH"
                   printf '4. Verification: run cargo check --manifest-path %s --lib --bins --tests (and targeted cargo test --manifest-path %s <test_name>) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo.\n' "$CARGO_PATH" "$CARGO_PATH"
                 } > "$PROMPT_FILE"
@@ -373,18 +369,16 @@ EOF
                 {
                   printf 'Resolve upstream issue #%s in %s immediately and surgically.\n' "$ISSUE_NUM" "$UPSTREAM"
                   printf 'FULL CONTEXT (already fetched—do NOT run directory listings or broad searches first):\n%s\n\n' "$ISSUE_SNAPSHOT"
-                  printf 'EXECUTION PROTOCOL (SPEED & ACCURACY):\n'
+                  printf '%s\n' 'EXECUTION PROTOCOL (SPEED & ACCURACY):'
                   printf '1. Turn 1 -> Open the exact file(s) shown in candidate_code_hits / tauri_commands (full repo_files list is also at %s if needed).\n' "$ISSUE_FILE"
-                  cat <<'EOF'
-2. Turn 2 -> Apply a minimal, focused edit directly to the target Rust/frontend file(s) using your file-editing tool. Never exit with 0 edits unless the issue is 100% already solved on master (if so, output 'ALREADY_FIXED: <file>:<line>').
-EOF
+                  printf '%s\n' '2. Turn 2 -> Apply a minimal, focused edit directly to the target Rust/frontend file(s) using your file-editing tool. Never exit with 0 edits unless the issue is 100% already solved on master (if so, output ALREADY_FIXED: <file>:<line>).'
                   printf '3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is %s. For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux. Add unit tests for shared logic where helpful.\n' "$CARGO_PATH"
                   printf '4. Verification: run cargo check --manifest-path %s --lib --bins --tests (and targeted cargo test --manifest-path %s <test_name>) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo.\n' "$CARGO_PATH" "$CARGO_PATH"
                 } > "$PROMPT_FILE"
               fi
 
               if [ -z "${WORKFLOW_PAT:-}" ]; then
-                printf '5. Do NOT create or edit files inside .github/workflows/.\n' >> "$PROMPT_FILE"
+                printf '%s\n' '5. Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
               fi
 
               if [ -n "$EXTRA_NOTE" ]; then
