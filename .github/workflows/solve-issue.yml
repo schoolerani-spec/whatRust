@@ -144,6 +144,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WORKFLOW_PAT: ${{ secrets.WORKFLOW_PAT }}
+          FORK: ${{ github.repository }}
           CI: "true"
           RAW_ISSUES: ${{ inputs.issue_numbers }}
           EXTRA_NOTE: ${{ inputs.extra_instructions }}
@@ -155,7 +156,6 @@ jobs:
         run: |
           set -euo pipefail
           UPSTREAM="karem505/whatRust"
-          FORK="${{ github.repository }}"
 
           git config --unset-all http.https://github.com/.extraheader || true
 
