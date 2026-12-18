@@ -35,7 +35,7 @@ on:
         required: false
         default: true
       multi_item_issue:
-        description: "Parse checklist/numbered sub-items and solve each sequentially into one final PR"
+        description: "Force multi-item mode (also auto-enabled when an issue has 2+ ### N. headings or - [ ] items)"
         type: boolean
         required: false
         default: false
@@ -234,7 +234,7 @@ jobs:
             echo "- **Models (max 3 × ${TIMEOUT_MINS}m):** \`${FREE_MODELS}\`"
             echo "- **Push auth:** \`${TOKEN_MODE}\`"
             echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${EXPLICIT_TARGETS:+ (\`${EXPLICIT_TARGETS}\`)}${ALL_FORK_BRANCHES:+ (auto-discovered: \`${ALL_FORK_BRANCHES}\`)}"
-            echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\`"
+            echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (auto-detects \`### N.\` headings & \`- [ ]\` checklists)"
             echo "- **Test verification:** \`${RUN_TESTS}\`"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
@@ -267,16 +267,17 @@ jobs:
             for BRANCH in $BRANCH_CANDIDATES; do
               SAFE_BRANCH_ID=$(printf '%s' "$BRANCH" | tr '/:' '__')
               ISSUE_FILE="/tmp/opencode-issue-${ISSUE_NUM}-${SAFE_BRANCH_ID}.json"
+              BODY_FILE="/tmp/opencode-body-${ISSUE_NUM}-${SAFE_BRANCH_ID}.md"
               DIFF_FILE="/tmp/opencode-diff-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               CMDS_FILE="/tmp/opencode-cmds-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               PROMPT_FILE="/tmp/opencode-prompt-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               LOG_FILE="/tmp/opencode-log-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
-              SUBITEMS_FILE="/tmp/opencode-subitems-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
+              SUBITEMS_JSON="/tmp/opencode-subitems-${ISSUE_NUM}-${SAFE_BRANCH_ID}.json"
               UPSTREAM_URL="https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}"
               DIFF_URL="https://github.com/${FORK}/compare/master...${BRANCH}"
               PR_BASE_URL="https://github.com/${UPSTREAM}/compare/master...${FORK%%/*}:${FORK##*/}:${BRANCH}?expand=1"
 
-              rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_FILE"
+              rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_JSON"
               git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
               git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
 
@@ -321,7 +322,7 @@ jobs:
                 sleep 2
                 if ! GH_ERR=$(gh issue view "$ISSUE_NUM" --repo "$UPSTREAM" --json title,body,comments,state 2>&1 > "$ISSUE_FILE"); then
                   CLEAN_GH_ERR=$(printf '%s' "$GH_ERR" | tr '\r\n|' '   ' | cut -c1-120)
-                  rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_FILE"
+                  rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_JSON"
                   git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
                   git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
                   FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
@@ -332,6 +333,7 @@ jobs:
 
               ISSUE_TITLE=$(jq -r '.title // "Untitled"' "$ISSUE_FILE" | tr '|\r\n`' '-   "' | tr -s ' ' | cut -c1-100)
               ISSUE_STATE=$(jq -r '.state // "UNKNOWN"' "$ISSUE_FILE")
+              jq -r '.body // ""' "$ISSUE_FILE" > "$BODY_FILE"
               REPO_FILES=$(git ls-files | head -n 200 | paste -sd ', ' -)
               CARGO_CONTENT=$(head -c 4000 "$CARGO_PATH" 2>/dev/null || true)
               grep -rn -A 2 '#\[tauri::command\]' src-tauri/src/ 2>/dev/null | head -n 120 > "$CMDS_FILE" || true
@@ -368,34 +370,62 @@ jobs:
 
               ISSUE_SNAPSHOT=$(jq -c '{issue, state, title, body, comments, cargo_manifest, candidate_code_hits, tauri_commands}' "$ISSUE_FILE")
 
-              # Parse sub-items if multi_item_issue is enabled
-              SUBITEM_COUNT=0
-              if [ "${MULTI_ITEM}" = "true" ]; then
-                jq -r '.body // ""' "$ISSUE_FILE" \
-                  | grep -E '^[[:space:]]*(-[[:space:]]*\[[[:space:]]\]|[0-9]+\.[[:space:]]*\[[[:space:]]\]|[0-9]+\.[[:space:]]+)' \
-                  | sed -E 's/^[[:space:]]*(-[[:space:]]*\[[[:space:]]\]|[0-9]+\.[[:space:]]*\[[[:space:]]\]|[0-9]+\.[[:space:]]+)[[:space:]]*//' \
-                  | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
-                  | awk 'NF' > "$SUBITEMS_FILE" || true
-                SUBITEM_COUNT=$(wc -l < "$SUBITEMS_FILE" | tr -d ' ')
+              # Parse sub-items: supports ### 1. Heading + body sections AND - [ ] / N. checklists
+              python3 - "$BODY_FILE" "$SUBITEMS_JSON" <<'PYEOF'
+          import json, re, sys
+          with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+              text = f.read()
+
+          items = []
+          # Pattern 1: ### 1. Title + full section details (Problem / Proposed Fix)
+          heading_matches = list(re.finditer(r'(?m)^#{2,4}\s+(\d+)[\.\)]\s+(.+)$', text))
+          if len(heading_matches) >= 2:
+              for i, m in enumerate(heading_matches):
+                  start = m.start()
+                  end = heading_matches[i + 1].start() if i + 1 < len(heading_matches) else len(text)
+                  title = m.group(2).strip()
+                  detail = text[start:end].strip()
+                  items.append({"num": m.group(1), "title": title, "detail": detail})
+          else:
+              # Pattern 2: - [ ] / - [ ] #N / N. [ ] / N. checklist items
+              for line in text.splitlines():
+                  m = re.match(r'^\s*(?:-\s*\[\s\]\s*(?:#?\d+[\.\):]?\s*)?|\d+\.\s*\[\s\]\s*|\d+\.\s+)(.+)$', line)
+                  if m:
+                      t = m.group(1).strip()
+                      if t:
+                          items.append({"num": str(len(items) + 1), "title": t, "detail": t})
+
+          with open(sys.argv[2], "w", encoding="utf-8") as f:
+              json.dump(items, f)
+          PYEOF
+
+              SUBITEM_COUNT=$(jq 'length' "$SUBITEMS_JSON")
+              USE_MULTI=0
+              if [ "$SUBITEM_COUNT" -ge 2 ]; then
+                USE_MULTI=1
               fi
 
-              if [ "${MULTI_ITEM}" = "true" ] && [ "$SUBITEM_COUNT" -gt 1 ]; then
+              if [ "$USE_MULTI" -eq 1 ]; then
                 SUB_SOLVED=0
                 SUB_FAILED=0
                 SUB_CHECKLIST=""
                 LAST_USED_MODEL="-"
                 IDX=0
 
-                while IFS= read -r SUB_TEXT || [ -n "$SUB_TEXT" ]; do
+                while [ "$IDX" -lt "$SUBITEM_COUNT" ]; do
+                  SUB_NUM=$(jq -r ".[$IDX].num" "$SUBITEMS_JSON")
+                  SUB_TITLE=$(jq -r ".[$IDX].title" "$SUBITEMS_JSON")
+                  SUB_DETAIL=$(jq -r ".[$IDX].detail" "$SUBITEMS_JSON")
                   IDX=$((IDX + 1))
-                  CLEAN_SUB=$(printf '%s' "$SUB_TEXT" | tr '|\r\n`' '-   "' | tr -s ' ' | cut -c1-120)
+
+                  CLEAN_SUB=$(printf '%s' "$SUB_TITLE" | tr '|\r\n`' '-   "' | tr -s ' ' | cut -c1-120)
                   CHECKPOINT_REF="refs/checkpoint/${SAFE_BRANCH_ID}"
                   git update-ref "$CHECKPOINT_REF" HEAD
                   git diff refs/upstream/master...HEAD 2>/dev/null | head -c 10000 > "$DIFF_FILE" || true
 
                   {
-                    printf 'You are working on sub-item %s of %s for upstream tracking issue #%s in %s.\n' "$IDX" "$SUBITEM_COUNT" "$ISSUE_NUM" "$UPSTREAM"
-                    printf 'TARGET SUB-ITEM ONLY: %s\n' "$SUB_TEXT"
+                    printf 'You are working on sub-item %s of %s (#%s: %s) for upstream tracking issue #%s in %s.\n' "$IDX" "$SUBITEM_COUNT" "$SUB_NUM" "$SUB_TITLE" "$ISSUE_NUM" "$UPSTREAM"
+                    printf 'TARGET SUB-ITEM SPECIFICATION (IMPLEMENT ONLY THIS ITEM RIGHT NOW):\n%s\n\n' "$SUB_DETAIL"
                     printf '%s\n' 'IMPORTANT: Implement ONLY this single sub-item right now. Previous sub-items may already be committed on this branch—do NOT revert or overwrite them.'
                     if [ -s "$DIFF_FILE" ]; then
                       printf '%s\n' 'CUMULATIVE BRANCH DIFF SO FAR (against upstream master):'
@@ -404,7 +434,7 @@ jobs:
                     fi
                     printf 'PARENT ISSUE CONTEXT:\n%s\n\n' "$ISSUE_SNAPSHOT"
                     printf '%s\n' 'EXECUTION PROTOCOL (SPEED & ACCURACY):'
-                    printf '1. Turn 1 -> Open the exact file(s) needed for sub-item: %s\n' "$SUB_TEXT"
+                    printf '1. Turn 1 -> Open the exact file(s) needed for: %s\n' "$SUB_TITLE"
                     printf '%s\n' '2. Turn 2 -> Apply a clean, focused edit using your file-editing tool. Never exit with 0 edits.'
                     printf '3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is %s. For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks directly.\n' "$CARGO_PATH"
                     printf '4. Verification: run cargo check --manifest-path %s --lib --bins --tests (and targeted cargo test if applicable) once after editing; fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
@@ -507,27 +537,27 @@ jobs:
                     fi
                     git add -A
                     if ! git diff --cached --quiet; then
-                      git commit -m "Part of #${ISSUE_NUM} (${IDX}/${SUBITEM_COUNT}): $(printf '%s' "$CLEAN_SUB" | cut -c1-55)"
+                      git commit -m "Part of #${ISSUE_NUM} (#${SUB_NUM}): $(printf '%s' "$CLEAN_SUB" | cut -c1-55)"
                       SUB_SOLVED=$((SUB_SOLVED + 1))
-                      SUB_CHECKLIST=$(printf '%s\n- [x] %s. %s' "$SUB_CHECKLIST" "$IDX" "$CLEAN_SUB")
-                      echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item ${IDX}/${SUBITEM_COUNT}: ${CLEAN_SUB} | Solved (committed) | \`${ITEM_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                      SUB_CHECKLIST=$(printf '%s\n- [x] #%s %s' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
+                      echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Solved (committed) | \`${ITEM_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                     else
                       SUB_FAILED=$((SUB_FAILED + 1))
-                      SUB_CHECKLIST=$(printf '%s\n- [ ] %s. %s' "$SUB_CHECKLIST" "$IDX" "$CLEAN_SUB")
-                      echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item ${IDX}/${SUBITEM_COUNT}: ${CLEAN_SUB} | Failed (empty diff) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                      SUB_CHECKLIST=$(printf '%s\n- [ ] #%s %s' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
+                      echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Failed (empty diff) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                     fi
                   else
                     git reset --hard "$CHECKPOINT_REF"
                     git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
                     SUB_FAILED=$((SUB_FAILED + 1))
-                    SUB_CHECKLIST=$(printf '%s\n- [ ] %s. %s' "$SUB_CHECKLIST" "$IDX" "$CLEAN_SUB")
-                    echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item ${IDX}/${SUBITEM_COUNT}: ${CLEAN_SUB} | Failed (${ITEM_NOTES%; }) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                    SUB_CHECKLIST=$(printf '%s\n- [ ] #%s %s' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
+                    echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Failed (${ITEM_NOTES%; }) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                   fi
 
                   git update-ref -d "$CHECKPOINT_REF" 2>/dev/null || true
-                done < "$SUBITEMS_FILE"
+                done
 
-                rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_FILE"
+                rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_JSON"
 
                 if [ "$SUB_SOLVED" -eq 0 ]; then
                   git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
@@ -721,7 +751,7 @@ jobs:
                 HAS_EXISTING_DIFF=1
               fi
 
-              rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_FILE"
+              rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_JSON"
 
               if [ "$SOLVED" -ne 1 ] && [ "$IMPROVING_MODE" -eq 1 ] && [ "$HAS_EXISTING_DIFF" -eq 1 ]; then
                 if cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests >/dev/null 2>&1; then
