@@ -39,11 +39,15 @@ on:
         type: boolean
         required: false
         default: false
+      item_range:
+        description: "Optional sub-item range for large tracking issues (e.g. 1-5 or 6-10; leave blank for all)"
+        required: false
+        default: ""
 
 jobs:
   solve:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 355
     permissions:
       contents: write
     steps:
@@ -159,9 +163,12 @@ jobs:
           RAW_TARGET_BRANCH: ${{ inputs.target_branch }}
           RUN_TESTS: ${{ inputs.run_tests }}
           MULTI_ITEM: ${{ inputs.multi_item_issue }}
+          ITEM_RANGE: ${{ inputs.item_range }}
         run: |
           set -euo pipefail
           UPSTREAM="karem505/whatRust"
+          JOB_START_TS=$(date +%s)
+          JOB_MAX_SECS=$((340 * 60))
 
           git config --unset-all http.https://github.com/.extraheader || true
 
@@ -176,6 +183,19 @@ jobs:
           [ -z "$TIMEOUT_MINS" ] && TIMEOUT_MINS=6
           [ "$TIMEOUT_MINS" -lt 2 ] && TIMEOUT_MINS=2
           [ "$TIMEOUT_MINS" -gt 20 ] && TIMEOUT_MINS=20
+
+          RANGE_START=""
+          RANGE_END=""
+          if [ -n "${ITEM_RANGE:-}" ]; then
+            CLEAN_RANGE=$(printf '%s' "$ITEM_RANGE" | tr -d ' ')
+            if printf '%s' "$CLEAN_RANGE" | grep -qE '^[0-9]+-[0-9]+$'; then
+              RANGE_START="${CLEAN_RANGE%-*}"
+              RANGE_END="${CLEAN_RANGE#*-}"
+            elif printf '%s' "$CLEAN_RANGE" | grep -qE '^[0-9]+$'; then
+              RANGE_START="$CLEAN_RANGE"
+              RANGE_END="$CLEAN_RANGE"
+            fi
+          fi
 
           if [ -f "Cargo.toml" ]; then
             CARGO_PATH="Cargo.toml"
@@ -235,16 +255,47 @@ jobs:
             echo "- **Push auth:** \`${TOKEN_MODE}\`"
             echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${EXPLICIT_TARGETS:+ (\`${EXPLICIT_TARGETS}\`)}${ALL_FORK_BRANCHES:+ (auto-discovered: \`${ALL_FORK_BRANCHES}\`)}"
             echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (auto-detects \`### N.\` headings & \`- [ ]\` checklists)"
+            echo "- **Item range filter:** \`${ITEM_RANGE:-all}\`"
+            echo "- **Job timeout guard:** \`340m soft cutoff / 355m hard limit\` (progressive push per solved sub-item)"
             echo "- **Test verification:** \`${RUN_TESTS}\`"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+          push_branch_safe() {
+            local target_branch="$1"
+            local push_out=""
+            if ! push_out=$(git push -u "$REMOTE_URL" "$target_branch" --force 2>&1); then
+              if printf '%s' "$push_out" | grep -qi "workflows"; then
+                echo "::warning::Push rejected due to workflow file permissions; stripping .github/workflows/* changes and retrying push."
+                git checkout refs/upstream/master -- .github/workflows 2>/dev/null || true
+                git clean -fd .github/workflows 2>/dev/null || true
+                git add -A
+                if ! git diff --cached --quiet; then
+                  git commit -m "chore: strip .github/workflows changes for token permissions"
+                fi
+                git push -u "$REMOTE_URL" "$target_branch" --force
+                return 2
+              else
+                printf '%s\n' "$push_out" >&2
+                return 1
+              fi
+            fi
+            return 0
+          }
+
           SUCCEEDED=""
           FAILED=""
 
           for ISSUE_NUM in $ISSUE_LIST; do
+            NOW_TS=$(date +%s)
+            if [ $((NOW_TS - JOB_START_TS)) -ge "$JOB_MAX_SECS" ]; then
+              echo "::warning::Approaching job timeout (340m). Stopping before #${ISSUE_NUM} so completed work is preserved."
+              echo "| [#${ISSUE_NUM}](https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}) | *Deferred* | Stopped (approaching 355m job timeout) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+              break
+            fi
+
             if [ "${IMPROVE_EXISTING}" = "true" ]; then
               if [ -n "$EXPLICIT_TARGETS" ]; then
                 BRANCH_CANDIDATES="$EXPLICIT_TARGETS"
@@ -370,14 +421,12 @@ jobs:
 
               ISSUE_SNAPSHOT=$(jq -c '{issue, state, title, body, comments, cargo_manifest, candidate_code_hits, tauri_commands}' "$ISSUE_FILE")
 
-              # Parse sub-items: supports ### 1. Heading + body sections AND - [ ] / N. checklists
               python3 - "$BODY_FILE" "$SUBITEMS_JSON" <<'PYEOF'
           import json, re, sys
           with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
               text = f.read()
 
           items = []
-          # Pattern 1: ### 1. Title + full section details (Problem / Proposed Fix)
           heading_matches = list(re.finditer(r'(?m)^#{2,4}\s+(\d+)[\.\)]\s+(.+)$', text))
           if len(heading_matches) >= 2:
               for i, m in enumerate(heading_matches):
@@ -387,7 +436,6 @@ jobs:
                   detail = text[start:end].strip()
                   items.append({"num": m.group(1), "title": title, "detail": detail})
           else:
-              # Pattern 2: - [ ] / - [ ] #N / N. [ ] / N. checklist items
               for line in text.splitlines():
                   m = re.match(r'^\s*(?:-\s*\[\s\]\s*(?:#?\d+[\.\):]?\s*)?|\d+\.\s*\[\s\]\s*|\d+\.\s+)(.+)$', line)
                   if m:
@@ -410,6 +458,8 @@ jobs:
                 SUB_FAILED=0
                 SUB_CHECKLIST=""
                 LAST_USED_MODEL="-"
+                WORKFLOW_STRIPPED_ON_PUSH=0
+                TIMED_OUT_EARLY=0
                 IDX=0
 
                 while [ "$IDX" -lt "$SUBITEM_COUNT" ]; do
@@ -417,8 +467,25 @@ jobs:
                   SUB_TITLE=$(jq -r ".[$IDX].title" "$SUBITEMS_JSON")
                   SUB_DETAIL=$(jq -r ".[$IDX].detail" "$SUBITEMS_JSON")
                   IDX=$((IDX + 1))
-
                   CLEAN_SUB=$(printf '%s' "$SUB_TITLE" | tr '|\r\n`' '-   "' | tr -s ' ' | cut -c1-120)
+
+                  if [ -n "$RANGE_START" ] && [ -n "$RANGE_END" ]; then
+                    if [ "$IDX" -lt "$RANGE_START" ] || [ "$IDX" -gt "$RANGE_END" ]; then
+                      SUB_FAILED=$((SUB_FAILED + 1))
+                      SUB_CHECKLIST=$(printf '%s\n- [ ] #%s %s (skipped by item_range)' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
+                      continue
+                    fi
+                  fi
+
+                  NOW_TS=$(date +%s)
+                  if [ $((NOW_TS - JOB_START_TS)) -ge "$JOB_MAX_SECS" ]; then
+                    echo "::warning::Approaching 355m job timeout at sub-item #${SUB_NUM} of #${ISSUE_NUM}. Preserving ${SUB_SOLVED} solved item(s)."
+                    SUB_FAILED=$((SUB_FAILED + 1))
+                    SUB_CHECKLIST=$(printf '%s\n- [ ] #%s %s (deferred — timeout guard)' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
+                    TIMED_OUT_EARLY=1
+                    continue
+                  fi
+
                   CHECKPOINT_REF="refs/checkpoint/${SAFE_BRANCH_ID}"
                   git update-ref "$CHECKPOINT_REF" HEAD
                   git diff refs/upstream/master...HEAD 2>/dev/null | head -c 10000 > "$DIFF_FILE" || true
@@ -538,9 +605,16 @@ jobs:
                     git add -A
                     if ! git diff --cached --quiet; then
                       git commit -m "Part of #${ISSUE_NUM} (#${SUB_NUM}): $(printf '%s' "$CLEAN_SUB" | cut -c1-55)"
+                      PUSH_RC=0
+                      push_branch_safe "$BRANCH" || PUSH_RC=$?
+                      if [ "$PUSH_RC" -eq 2 ]; then
+                        WORKFLOW_STRIPPED_ON_PUSH=1
+                      elif [ "$PUSH_RC" -ne 0 ]; then
+                        echo "::warning::Progressive push failed for #${ISSUE_NUM} item #${SUB_NUM}; will retry at final push."
+                      fi
                       SUB_SOLVED=$((SUB_SOLVED + 1))
                       SUB_CHECKLIST=$(printf '%s\n- [x] #%s %s' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
-                      echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Solved (committed) | \`${ITEM_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                      echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Solved & pushed | \`${ITEM_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                     else
                       SUB_FAILED=$((SUB_FAILED + 1))
                       SUB_CHECKLIST=$(printf '%s\n- [ ] #%s %s' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
@@ -593,23 +667,12 @@ jobs:
 
                 PR_BODY=$(printf "## Summary\n- %s %s#%s (%s/%s sub-items completed)\n\n## Sub-Item Progress%s\n\n## Changed Files\n%s\n\n## Verification\n- %s." "$CLOSING_KW" "$UPSTREAM" "$ISSUE_NUM" "$SUB_SOLVED" "$SUBITEM_COUNT" "$SUB_CHECKLIST" "$CHANGED_FILES" "$VERIFY_NOTE")
 
-                WORKFLOW_STRIPPED_ON_PUSH=0
-                PUSH_OUT=""
-                if ! PUSH_OUT=$(git push -u "$REMOTE_URL" "$BRANCH" --force 2>&1); then
-                  if printf '%s' "$PUSH_OUT" | grep -qi "workflows"; then
-                    echo "::warning::Push rejected due to workflow file permissions; stripping .github/workflows/* changes and retrying push."
-                    git checkout refs/upstream/master -- .github/workflows 2>/dev/null || true
-                    git clean -fd .github/workflows 2>/dev/null || true
-                    git add -A
-                    if ! git diff --cached --quiet; then
-                      git commit -m "chore: strip .github/workflows changes for token permissions"
-                    fi
-                    git push -u "$REMOTE_URL" "$BRANCH" --force
-                    WORKFLOW_STRIPPED_ON_PUSH=1
-                  else
-                    printf '%s\n' "$PUSH_OUT" >&2
-                    exit 1
-                  fi
+                FINAL_PUSH_RC=0
+                push_branch_safe "$BRANCH" || FINAL_PUSH_RC=$?
+                if [ "$FINAL_PUSH_RC" -eq 2 ]; then
+                  WORKFLOW_STRIPPED_ON_PUSH=1
+                elif [ "$FINAL_PUSH_RC" -ne 0 ]; then
+                  exit 1
                 fi
 
                 git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
@@ -620,9 +683,8 @@ jobs:
                 PR_URL="${PR_BASE_URL}&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
 
                 STATUS_LABEL="${CLOSING_KW} #${ISSUE_NUM} (${SUB_SOLVED}/${SUBITEM_COUNT} items)"
-                if [ "$WORKFLOW_STRIPPED_ON_PUSH" -eq 1 ]; then
-                  STATUS_LABEL="${STATUS_LABEL} (workflow edits excluded)"
-                fi
+                [ "$TIMED_OUT_EARLY" -eq 1 ] && STATUS_LABEL="${STATUS_LABEL} (stopped at timeout guard)"
+                [ "$WORKFLOW_STRIPPED_ON_PUSH" -eq 1 ] && STATUS_LABEL="${STATUS_LABEL} (workflow edits excluded)"
 
                 echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | **FINAL PR:** ${ISSUE_TITLE} | ${STATUS_LABEL} | \`${LAST_USED_MODEL}\` | ${FILE_COUNT} file(s) | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$GITHUB_STEP_SUMMARY"
                 SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}(${BRANCH})"
@@ -809,23 +871,12 @@ jobs:
                 git add -A
                 if ! git diff --cached --quiet; then
                   git commit -m "$PR_TITLE" -m "$PR_BODY"
-                  PUSH_OUT=""
-                  if ! PUSH_OUT=$(git push -u "$REMOTE_URL" "$BRANCH" --force 2>&1); then
-                    if printf '%s' "$PUSH_OUT" | grep -qi "workflows"; then
-                      echo "::warning::Push rejected due to workflow file permissions; stripping .github/workflows/* changes and retrying push."
-                      git checkout refs/upstream/master -- .github/workflows 2>/dev/null || true
-                      git clean -fd .github/workflows 2>/dev/null || true
-                      git add -A
-                      FILE_COUNT=$(git diff --name-only refs/upstream/master HEAD~1 | wc -l | tr -d ' ')
-                      CHANGED_FILES=$(git diff --name-only refs/upstream/master HEAD~1 | head -n 15 | sed 's/^/- /')
-                      PR_BODY=$(printf "## Summary\n- Fixes %s#%s (%s)\n\n## Changed Files\n%s\n\n## Verification\n- %s." "$UPSTREAM" "$ISSUE_NUM" "$ISSUE_TITLE" "$CHANGED_FILES" "$VERIFY_NOTE")
-                      git commit --amend -m "$PR_TITLE" -m "$PR_BODY"
-                      git push -u "$REMOTE_URL" "$BRANCH" --force
-                      WORKFLOW_STRIPPED_ON_PUSH=1
-                    else
-                      printf '%s\n' "$PUSH_OUT" >&2
-                      exit 1
-                    fi
+                  PUSH_RC=0
+                  push_branch_safe "$BRANCH" || PUSH_RC=$?
+                  if [ "$PUSH_RC" -eq 2 ]; then
+                    WORKFLOW_STRIPPED_ON_PUSH=1
+                  elif [ "$PUSH_RC" -ne 0 ]; then
+                    exit 1
                   fi
                 fi
               fi
