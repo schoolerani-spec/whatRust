@@ -34,6 +34,11 @@ on:
         type: boolean
         required: false
         default: true
+      multi_item_issue:
+        description: "Parse checklist/numbered sub-items and solve each sequentially into one final PR"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   solve:
@@ -153,6 +158,7 @@ jobs:
           IMPROVE_EXISTING: ${{ inputs.improve_existing_branch }}
           RAW_TARGET_BRANCH: ${{ inputs.target_branch }}
           RUN_TESTS: ${{ inputs.run_tests }}
+          MULTI_ITEM: ${{ inputs.multi_item_issue }}
         run: |
           set -euo pipefail
           UPSTREAM="karem505/whatRust"
@@ -228,6 +234,7 @@ jobs:
             echo "- **Models (max 3 × ${TIMEOUT_MINS}m):** \`${FREE_MODELS}\`"
             echo "- **Push auth:** \`${TOKEN_MODE}\`"
             echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${EXPLICIT_TARGETS:+ (\`${EXPLICIT_TARGETS}\`)}${ALL_FORK_BRANCHES:+ (auto-discovered: \`${ALL_FORK_BRANCHES}\`)}"
+            echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\`"
             echo "- **Test verification:** \`${RUN_TESTS}\`"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
@@ -264,11 +271,12 @@ jobs:
               CMDS_FILE="/tmp/opencode-cmds-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               PROMPT_FILE="/tmp/opencode-prompt-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               LOG_FILE="/tmp/opencode-log-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
+              SUBITEMS_FILE="/tmp/opencode-subitems-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               UPSTREAM_URL="https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}"
               DIFF_URL="https://github.com/${FORK}/compare/master...${BRANCH}"
               PR_BASE_URL="https://github.com/${UPSTREAM}/compare/master...${FORK%%/*}:${FORK##*/}:${BRANCH}?expand=1"
 
-              rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE"
+              rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_FILE"
               git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
               git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
 
@@ -313,7 +321,7 @@ jobs:
                 sleep 2
                 if ! GH_ERR=$(gh issue view "$ISSUE_NUM" --repo "$UPSTREAM" --json title,body,comments,state 2>&1 > "$ISSUE_FILE"); then
                   CLEAN_GH_ERR=$(printf '%s' "$GH_ERR" | tr '\r\n|' '   ' | cut -c1-120)
-                  rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE"
+                  rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_FILE"
                   git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
                   git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
                   FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
@@ -359,6 +367,237 @@ jobs:
               }' "$ISSUE_FILE" > "${ISSUE_FILE}.tmp" && mv "${ISSUE_FILE}.tmp" "$ISSUE_FILE"
 
               ISSUE_SNAPSHOT=$(jq -c '{issue, state, title, body, comments, cargo_manifest, candidate_code_hits, tauri_commands}' "$ISSUE_FILE")
+
+              # Parse sub-items if multi_item_issue is enabled
+              SUBITEM_COUNT=0
+              if [ "${MULTI_ITEM}" = "true" ]; then
+                jq -r '.body // ""' "$ISSUE_FILE" \
+                  | grep -E '^[[:space:]]*(-[[:space:]]*\[[[:space:]]\]|[0-9]+\.[[:space:]]*\[[[:space:]]\]|[0-9]+\.[[:space:]]+)' \
+                  | sed -E 's/^[[:space:]]*(-[[:space:]]*\[[[:space:]]\]|[0-9]+\.[[:space:]]*\[[[:space:]]\]|[0-9]+\.[[:space:]]+)[[:space:]]*//' \
+                  | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//' \
+                  | awk 'NF' > "$SUBITEMS_FILE" || true
+                SUBITEM_COUNT=$(wc -l < "$SUBITEMS_FILE" | tr -d ' ')
+              fi
+
+              if [ "${MULTI_ITEM}" = "true" ] && [ "$SUBITEM_COUNT" -gt 1 ]; then
+                SUB_SOLVED=0
+                SUB_FAILED=0
+                SUB_CHECKLIST=""
+                LAST_USED_MODEL="-"
+                IDX=0
+
+                while IFS= read -r SUB_TEXT || [ -n "$SUB_TEXT" ]; do
+                  IDX=$((IDX + 1))
+                  CLEAN_SUB=$(printf '%s' "$SUB_TEXT" | tr '|\r\n`' '-   "' | tr -s ' ' | cut -c1-120)
+                  CHECKPOINT_REF="refs/checkpoint/${SAFE_BRANCH_ID}"
+                  git update-ref "$CHECKPOINT_REF" HEAD
+                  git diff refs/upstream/master...HEAD 2>/dev/null | head -c 10000 > "$DIFF_FILE" || true
+
+                  {
+                    printf 'You are working on sub-item %s of %s for upstream tracking issue #%s in %s.\n' "$IDX" "$SUBITEM_COUNT" "$ISSUE_NUM" "$UPSTREAM"
+                    printf 'TARGET SUB-ITEM ONLY: %s\n' "$SUB_TEXT"
+                    printf '%s\n' 'IMPORTANT: Implement ONLY this single sub-item right now. Previous sub-items may already be committed on this branch—do NOT revert or overwrite them.'
+                    if [ -s "$DIFF_FILE" ]; then
+                      printf '%s\n' 'CUMULATIVE BRANCH DIFF SO FAR (against upstream master):'
+                      cat "$DIFF_FILE"
+                      printf '\n\n'
+                    fi
+                    printf 'PARENT ISSUE CONTEXT:\n%s\n\n' "$ISSUE_SNAPSHOT"
+                    printf '%s\n' 'EXECUTION PROTOCOL (SPEED & ACCURACY):'
+                    printf '1. Turn 1 -> Open the exact file(s) needed for sub-item: %s\n' "$SUB_TEXT"
+                    printf '%s\n' '2. Turn 2 -> Apply a clean, focused edit using your file-editing tool. Never exit with 0 edits.'
+                    printf '3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is %s. For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks directly.\n' "$CARGO_PATH"
+                    printf '4. Verification: run cargo check --manifest-path %s --lib --bins --tests (and targeted cargo test if applicable) once after editing; fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
+                  } > "$PROMPT_FILE"
+
+                  if [ -z "${WORKFLOW_PAT:-}" ]; then
+                    printf '%s\n' '5. Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
+                  fi
+                  if [ -n "$EXTRA_NOTE" ]; then
+                    printf '\nEXTRA GUIDANCE:\n%s\n' "$EXTRA_NOTE" >> "$PROMPT_FILE"
+                  fi
+
+                  SUB_PROMPT=$(cat "$PROMPT_FILE")
+                  ITEM_OK=0
+                  ITEM_MODEL="-"
+                  ITEM_NOTES=""
+                  PREV_FAILURE=""
+
+                  for model in $FREE_MODELS; do
+                    SHORT_MODEL="${model#opencode/}"
+                    EXIT_CODE=0
+                    : > "$LOG_FILE"
+
+                    CURRENT_PROMPT="$SUB_PROMPT"
+                    if [ -n "$PREV_FAILURE" ]; then
+                      CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS MODEL ATTEMPT FAILED (%s) — avoid repeating that mistake and apply a working patch directly.\n' "$SUB_PROMPT" "$PREV_FAILURE")
+                    fi
+
+                    timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
+                    tail -c 65536 "$LOG_FILE" || true
+
+                    if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
+                      git checkout "$CHECKPOINT_REF" -- .github/workflows 2>/dev/null || true
+                      git clean -fd .github/workflows 2>/dev/null || true
+                    fi
+
+                    REAL_CHANGES=$(git status --porcelain | grep -vE '^\?\? \.' || true)
+
+                    if [ -z "$REAL_CHANGES" ] && [ "$EXIT_CODE" -ne 124 ] && [ "$EXIT_CODE" -ne 137 ] && ! grep -q 'ALREADY_FIXED:' "$LOG_FILE"; then
+                      NUDGE_PROMPT=$(printf '%s\n\nCRITICAL CORRECTION: You exited with 0 edits. Immediately call your file-editing tool to implement this sub-item now, then verify with cargo check.' "$CURRENT_PROMPT")
+                      : > "$LOG_FILE"
+                      timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$NUDGE_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
+                      tail -c 65536 "$LOG_FILE" || true
+
+                      if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
+                        git checkout "$CHECKPOINT_REF" -- .github/workflows 2>/dev/null || true
+                        git clean -fd .github/workflows 2>/dev/null || true
+                      fi
+
+                      REAL_CHANGES=$(git status --porcelain | grep -vE '^\?\? \.' || true)
+                    fi
+
+                    if [ -n "$REAL_CHANGES" ]; then
+                      if printf '%s\n' "$REAL_CHANGES" | grep -qE ' (src/|index\.html|package\.json)' && [ -f "package.json" ] && jq -e '.scripts.build' package.json >/dev/null 2>&1; then
+                        if [ -f "bun.lockb" ] || [ -f "bun.lock" ]; then
+                          bun run build >/dev/null 2>&1 || true
+                        elif [ -f "pnpm-lock.yaml" ]; then
+                          pnpm build >/dev/null 2>&1 || true
+                        elif [ -f "yarn.lock" ]; then
+                          yarn build >/dev/null 2>&1 || true
+                        else
+                          npm run build >/dev/null 2>&1 || true
+                        fi
+                      fi
+
+                      if CHECK_OUT=$(cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests 2>&1); then
+                        if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
+                          ITEM_OK=1
+                          ITEM_MODEL="$model"
+                          LAST_USED_MODEL="$model"
+                          break
+                        else
+                          TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
+                          PREV_FAILURE="${SHORT_MODEL} failed cargo test: ${TEST_SNIPPET}"
+                          ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: cargo test failed; "
+                        fi
+                      else
+                        CHECK_ERR=$(printf '%s' "$CHECK_OUT" | grep -E '^error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
+                        PREV_FAILURE="${SHORT_MODEL} failed cargo check: ${CHECK_ERR}"
+                        ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: cargo check failed; "
+                      fi
+                    elif [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ]; then
+                      PREV_FAILURE="${SHORT_MODEL} timed out before editing files"
+                      ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: timed out; "
+                    else
+                      PREV_FAILURE="${SHORT_MODEL} exited with 0 edits"
+                      ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: 0 edits; "
+                    fi
+
+                    git reset --hard "$CHECKPOINT_REF"
+                    git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
+                  done
+
+                  if [ "$ITEM_OK" -eq 1 ]; then
+                    if ! git status --porcelain | grep -qE 'Cargo\.toml$'; then
+                      git checkout "$CHECKPOINT_REF" -- Cargo.lock src-tauri/Cargo.lock 2>/dev/null || true
+                    fi
+                    if ! git status --porcelain | grep -qE 'package\.json$'; then
+                      git checkout "$CHECKPOINT_REF" -- package-lock.json bun.lockb bun.lock pnpm-lock.yaml yarn.lock 2>/dev/null || true
+                    fi
+                    git add -A
+                    if ! git diff --cached --quiet; then
+                      git commit -m "Part of #${ISSUE_NUM} (${IDX}/${SUBITEM_COUNT}): $(printf '%s' "$CLEAN_SUB" | cut -c1-55)"
+                      SUB_SOLVED=$((SUB_SOLVED + 1))
+                      SUB_CHECKLIST=$(printf '%s\n- [x] %s. %s' "$SUB_CHECKLIST" "$IDX" "$CLEAN_SUB")
+                      echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item ${IDX}/${SUBITEM_COUNT}: ${CLEAN_SUB} | Solved (committed) | \`${ITEM_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                    else
+                      SUB_FAILED=$((SUB_FAILED + 1))
+                      SUB_CHECKLIST=$(printf '%s\n- [ ] %s. %s' "$SUB_CHECKLIST" "$IDX" "$CLEAN_SUB")
+                      echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item ${IDX}/${SUBITEM_COUNT}: ${CLEAN_SUB} | Failed (empty diff) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                    fi
+                  else
+                    git reset --hard "$CHECKPOINT_REF"
+                    git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
+                    SUB_FAILED=$((SUB_FAILED + 1))
+                    SUB_CHECKLIST=$(printf '%s\n- [ ] %s. %s' "$SUB_CHECKLIST" "$IDX" "$CLEAN_SUB")
+                    echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item ${IDX}/${SUBITEM_COUNT}: ${CLEAN_SUB} | Failed (${ITEM_NOTES%; }) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                  fi
+
+                  git update-ref -d "$CHECKPOINT_REF" 2>/dev/null || true
+                done < "$SUBITEMS_FILE"
+
+                rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_FILE"
+
+                if [ "$SUB_SOLVED" -eq 0 ]; then
+                  git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
+                  git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
+                  FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
+                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Failed (0/${SUBITEM_COUNT} sub-items solved) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                  continue
+                fi
+
+                if [ "$SUB_FAILED" -eq 0 ]; then
+                  CLOSING_KW="Fixes"
+                else
+                  CLOSING_KW="Part of"
+                fi
+
+                FILE_COUNT=$(git diff --name-only refs/upstream/master...HEAD | wc -l | tr -d ' ')
+                CHANGED_FILES=$(git diff --name-only refs/upstream/master...HEAD | head -n 15 | sed 's/^/- /')
+                if [ "$FILE_COUNT" -gt 15 ]; then
+                  CHANGED_FILES=$(printf '%s\n- ...and %s more file(s)' "$CHANGED_FILES" "$((FILE_COUNT - 15))")
+                fi
+
+                VERIFY_NOTE="Verified with cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests"
+                if [ "${RUN_TESTS}" = "true" ]; then
+                  VERIFY_NOTE="${VERIFY_NOTE} and cargo test --manifest-path ${CARGO_PATH} --lib --bins --tests"
+                fi
+
+                RAW_PR_TITLE="${CLOSING_KW} #${ISSUE_NUM}: ${ISSUE_TITLE} (${SUB_SOLVED}/${SUBITEM_COUNT} items)"
+                if [ "${#RAW_PR_TITLE}" -gt 70 ]; then
+                  PR_TITLE=$(printf '%s' "${RAW_PR_TITLE:0:67}" | sed 's/ [^ ]*$//')
+                else
+                  PR_TITLE="$RAW_PR_TITLE"
+                fi
+
+                PR_BODY=$(printf "## Summary\n- %s %s#%s (%s/%s sub-items completed)\n\n## Sub-Item Progress%s\n\n## Changed Files\n%s\n\n## Verification\n- %s." "$CLOSING_KW" "$UPSTREAM" "$ISSUE_NUM" "$SUB_SOLVED" "$SUBITEM_COUNT" "$SUB_CHECKLIST" "$CHANGED_FILES" "$VERIFY_NOTE")
+
+                WORKFLOW_STRIPPED_ON_PUSH=0
+                PUSH_OUT=""
+                if ! PUSH_OUT=$(git push -u "$REMOTE_URL" "$BRANCH" --force 2>&1); then
+                  if printf '%s' "$PUSH_OUT" | grep -qi "workflows"; then
+                    echo "::warning::Push rejected due to workflow file permissions; stripping .github/workflows/* changes and retrying push."
+                    git checkout refs/upstream/master -- .github/workflows 2>/dev/null || true
+                    git clean -fd .github/workflows 2>/dev/null || true
+                    git add -A
+                    if ! git diff --cached --quiet; then
+                      git commit -m "chore: strip .github/workflows changes for token permissions"
+                    fi
+                    git push -u "$REMOTE_URL" "$BRANCH" --force
+                    WORKFLOW_STRIPPED_ON_PUSH=1
+                  else
+                    printf '%s\n' "$PUSH_OUT" >&2
+                    exit 1
+                  fi
+                fi
+
+                git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
+                git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
+
+                ENCODED_TITLE=$(jq -rn --arg v "$PR_TITLE" '$v|@uri')
+                ENCODED_BODY=$(jq -rn --arg v "$PR_BODY" '$v|@uri')
+                PR_URL="${PR_BASE_URL}&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
+
+                STATUS_LABEL="${CLOSING_KW} #${ISSUE_NUM} (${SUB_SOLVED}/${SUBITEM_COUNT} items)"
+                if [ "$WORKFLOW_STRIPPED_ON_PUSH" -eq 1 ]; then
+                  STATUS_LABEL="${STATUS_LABEL} (workflow edits excluded)"
+                fi
+
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | **FINAL PR:** ${ISSUE_TITLE} | ${STATUS_LABEL} | \`${LAST_USED_MODEL}\` | ${FILE_COUNT} file(s) | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$GITHUB_STEP_SUMMARY"
+                SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}(${BRANCH})"
+                continue
+              fi
 
               if [ "$IMPROVING_MODE" -eq 1 ]; then
                 {
@@ -482,7 +721,7 @@ jobs:
                 HAS_EXISTING_DIFF=1
               fi
 
-              rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE"
+              rm -f "$ISSUE_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_FILE"
 
               if [ "$SOLVED" -ne 1 ] && [ "$IMPROVING_MODE" -eq 1 ] && [ "$HAS_EXISTING_DIFF" -eq 1 ]; then
                 if cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests >/dev/null 2>&1; then
