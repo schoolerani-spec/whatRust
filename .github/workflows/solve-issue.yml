@@ -246,7 +246,6 @@ jobs:
             FREE_MODELS="opencode/deepseek-v4.1-flash-free opencode/hy4-flash-free"
           fi
 
-          # Live OpenCode diagnostic header
           echo "=== OpenCode Environment ==="
           opencode --version 2>/dev/null || echo "opencode --version unavailable"
           echo "Selected free models: ${FREE_MODELS}"
@@ -269,6 +268,39 @@ jobs:
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+          extract_pr_summary() {
+            local log_file="$1"
+            python3 - "$log_file" <<'PYEOF'
+          import re, sys
+          try:
+              with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
+                  raw = f.read()
+          except Exception:
+              sys.exit(0)
+          # Strip ANSI escape codes
+          clean = re.sub(r'\x1b\[[0-9;]*m', '', raw)
+          matches = list(re.finditer(r'PR_SUMMARY:\s*\n((?:[ \t]*[-*]\s+.+\n?)+)', clean))
+          if matches:
+              block = matches[-1].group(1)
+              lines = []
+              for line in block.splitlines():
+                  m = re.match(r'^\s*[-*]\s+(.+)$', line)
+                  if m:
+                      t = m.group(1).strip()
+                      if t:
+                          lines.append(f"- {t}")
+              if lines:
+                  print("\n".join(lines[:4]))
+                  sys.exit(0)
+          # Inline fallback: PR_SUMMARY: single sentence
+          inline = list(re.finditer(r'PR_SUMMARY:\s*(.+)', clean))
+          if inline:
+              t = inline[-1].group(1).strip()
+              if t:
+                  print(f"- {t}")
+          PYEOF
+          }
 
           diagnose_attempt() {
             local log_file="$1"
@@ -490,7 +522,6 @@ jobs:
               if [ "$USE_MULTI" -eq 1 ]; then
                 SUB_SOLVED=0
                 SUB_FAILED=0
-                SUB_CHECKLIST=""
                 SUMMARY_BULLETS=""
                 LAST_USED_MODEL="-"
                 WORKFLOW_STRIPPED_ON_PUSH=0
@@ -507,7 +538,6 @@ jobs:
                   if [ -n "$RANGE_START" ] && [ -n "$RANGE_END" ]; then
                     if [ "$IDX" -lt "$RANGE_START" ] || [ "$IDX" -gt "$RANGE_END" ]; then
                       SUB_FAILED=$((SUB_FAILED + 1))
-                      SUB_CHECKLIST=$(printf '%s\n- [ ] #%s %s (skipped by item_range)' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
                       continue
                     fi
                   fi
@@ -516,7 +546,6 @@ jobs:
                   if [ $((NOW_TS - JOB_START_TS)) -ge "$JOB_MAX_SECS" ]; then
                     echo "::warning::Approaching 355m job timeout at sub-item #${SUB_NUM} of #${ISSUE_NUM}. Preserving ${SUB_SOLVED} solved item(s)."
                     SUB_FAILED=$((SUB_FAILED + 1))
-                    SUB_CHECKLIST=$(printf '%s\n- [ ] #%s %s (deferred — timeout guard)' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
                     TIMED_OUT_EARLY=1
                     continue
                   fi
@@ -540,10 +569,13 @@ jobs:
                     printf '4. CROSS-PLATFORM CI: Runner is Linux (ubuntu-latest). For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks cleanly without trying to run platform-only binaries.\n'
                     printf '5. TARGETED VERIFY: Run cargo check --manifest-path %s --lib --bins --tests once after editing and fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
                     printf '%s\n' '6. ALREADY SOLVED: Only if this exact sub-item is 100% already implemented on master or in the cumulative diff above, output ALREADY_FIXED: <file>:<line> and exit.'
+                    printf '%s\n' '7. FINAL OUTPUT: After verifying, end your response with:'
+                    printf '%s\n' 'PR_SUMMARY:'
+                    printf '%s\n' '- <concise sentence describing only HOW you fixed/approached this sub-item — no issue restatement, no file counts>'
                   } > "$PROMPT_FILE"
 
                   if [ -z "${WORKFLOW_PAT:-}" ]; then
-                    printf '%s\n' '7. FORBIDDEN: Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
+                    printf '%s\n' '8. FORBIDDEN: Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
                   fi
                   if [ -n "$EXTRA_NOTE" ]; then
                     printf '\nEXTRA GUIDANCE:\n%s\n' "$EXTRA_NOTE" >> "$PROMPT_FILE"
@@ -553,6 +585,7 @@ jobs:
                   ITEM_OK=0
                   ITEM_ALREADY=0
                   ITEM_MODEL="-"
+                  ITEM_SUMMARY=""
                   ITEM_NOTES=""
                   PREV_FAILURE=""
 
@@ -587,7 +620,6 @@ jobs:
                       break
                     fi
 
-                    # Skip retry nudge if CLI hit auth, rate-limit, model-missing, or empty-timeout hang
                     if [ -z "$REAL_CHANGES" ] && printf '%s' "$DIAG" | grep -qE '^(NO_EDITS)'; then
                       NUDGE_PROMPT=$(printf '%s\n\nCRITICAL: Your working tree has 0 edits. Skip all prose and immediately call your file-editing tool to implement this sub-item now, then verify with cargo check.' "$CURRENT_PROMPT")
                       : > "$LOG_FILE"
@@ -621,6 +653,7 @@ jobs:
                           ITEM_OK=1
                           ITEM_MODEL="$model"
                           LAST_USED_MODEL="$model"
+                          ITEM_SUMMARY=$(extract_pr_summary "$LOG_FILE" || true)
                           break
                         else
                           TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error(\[E[0-9]+\])?:' | head -n 4 | tr '\r\n|' '   ' | cut -c1-220)
@@ -643,8 +676,6 @@ jobs:
 
                   if [ "$ITEM_ALREADY" -eq 1 ]; then
                     SUB_SOLVED=$((SUB_SOLVED + 1))
-                    SUMMARY_BULLETS=$(printf '%s\n- Confirmed #%s (%s) is already present on branch.' "$SUMMARY_BULLETS" "$SUB_NUM" "$CLEAN_SUB")
-                    SUB_CHECKLIST=$(printf '%s\n- [x] #%s %s (already present)' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
                     echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Verified (already present) | \`${ITEM_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                   elif [ "$ITEM_OK" -eq 1 ]; then
                     if ! git status --porcelain | grep -qE 'Cargo\.toml$'; then
@@ -664,19 +695,18 @@ jobs:
                         echo "::warning::Progressive push failed for #${ISSUE_NUM} item #${SUB_NUM}; will retry at final push."
                       fi
                       SUB_SOLVED=$((SUB_SOLVED + 1))
-                      SUMMARY_BULLETS=$(printf '%s\n- Implemented #%s: %s.' "$SUMMARY_BULLETS" "$SUB_NUM" "$CLEAN_SUB")
-                      SUB_CHECKLIST=$(printf '%s\n- [x] #%s %s' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
+                      if [ -n "$ITEM_SUMMARY" ]; then
+                        SUMMARY_BULLETS=$(printf '%s\n%s' "$SUMMARY_BULLETS" "$ITEM_SUMMARY")
+                      fi
                       echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Solved & pushed | \`${ITEM_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                     else
                       SUB_FAILED=$((SUB_FAILED + 1))
-                      SUB_CHECKLIST=$(printf '%s\n- [ ] #%s %s' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
                       echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Failed (empty diff) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                     fi
                   else
                     git reset --hard "$CHECKPOINT_REF"
                     git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
                     SUB_FAILED=$((SUB_FAILED + 1))
-                    SUB_CHECKLIST=$(printf '%s\n- [ ] #%s %s' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
                     echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Failed (${ITEM_NOTES%; }) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                   fi
 
@@ -700,11 +730,6 @@ jobs:
                 fi
 
                 FILE_COUNT=$(git diff --name-only refs/upstream/master...HEAD | wc -l | tr -d ' ')
-                CHANGED_FILES=$(git diff --name-only refs/upstream/master...HEAD | head -n 15 | paste -sd ', ' -)
-                if [ "$FILE_COUNT" -gt 15 ]; then
-                  CHANGED_FILES="${CHANGED_FILES}, and $((FILE_COUNT - 15)) more"
-                fi
-
                 RAW_PR_TITLE="Fix #${ISSUE_NUM}: ${ISSUE_TITLE} (${SUB_SOLVED}/${SUBITEM_COUNT} items)"
                 if [ "${#RAW_PR_TITLE}" -gt 70 ]; then
                   PR_TITLE=$(printf '%s' "${RAW_PR_TITLE:0:67}" | sed 's/ [^ ]*$//')
@@ -712,7 +737,10 @@ jobs:
                   PR_TITLE="$RAW_PR_TITLE"
                 fi
 
-                PR_BODY=$(printf "## Summary%s\n- Updated %s (%s file(s)).\n\n## Sub-Item Progress%s\n\n%s" "$SUMMARY_BULLETS" "$CHANGED_FILES" "$FILE_COUNT" "$SUB_CHECKLIST" "$REF_LINE")
+                if [ -z "$SUMMARY_BULLETS" ]; then
+                  SUMMARY_BULLETS=$(printf '\n- Applied targeted fixes across the implemented sub-items.')
+                fi
+                PR_BODY=$(printf "## Summary%s\n\n%s" "$SUMMARY_BULLETS" "$REF_LINE")
 
                 FINAL_PUSH_RC=0
                 push_branch_safe "$BRANCH" || FINAL_PUSH_RC=$?
@@ -749,6 +777,9 @@ jobs:
                   printf '%s\n' '3. NO NEW HEAVY CRATES: Stick to existing Cargo.toml / package.json dependencies.'
                   printf '%s\n' '4. CROSS-PLATFORM CI: Runner is Linux (ubuntu-latest). Edit #[cfg(target_os = "macos")] / #[cfg(target_os = "windows")] blocks directly.'
                   printf '5. TARGETED VERIFY: Run cargo check --manifest-path %s --lib --bins --tests once after editing and fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
+                  printf '%s\n' '6. FINAL OUTPUT: After verifying, end your response with:'
+                  printf '%s\n' 'PR_SUMMARY:'
+                  printf '%s\n' '- <1 to 3 concise bullets describing only HOW you fixed/approached the issue — no issue restatement, no file counts>'
                 } > "$PROMPT_FILE"
               else
                 {
@@ -761,11 +792,14 @@ jobs:
                   printf '%s\n' '4. CROSS-PLATFORM CI: Runner is Linux (ubuntu-latest). Edit #[cfg(target_os = "macos")] / #[cfg(target_os = "windows")] blocks directly.'
                   printf '5. TARGETED VERIFY: Run cargo check --manifest-path %s --lib --bins --tests once after editing and fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
                   printf '%s\n' '6. ALREADY SOLVED: Only if the issue is 100% already resolved on master, output ALREADY_FIXED: <file>:<line> and exit.'
+                  printf '%s\n' '7. FINAL OUTPUT: After verifying, end your response with:'
+                  printf '%s\n' 'PR_SUMMARY:'
+                  printf '%s\n' '- <1 to 3 concise bullets describing only HOW you fixed/approached the issue — no issue restatement, no file counts>'
                 } > "$PROMPT_FILE"
               fi
 
               if [ -z "${WORKFLOW_PAT:-}" ]; then
-                printf '%s\n' '7. FORBIDDEN: Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
+                printf '%s\n' '8. FORBIDDEN: Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
               fi
 
               if [ -n "$EXTRA_NOTE" ]; then
@@ -777,6 +811,7 @@ jobs:
               SOLVED=0
               ALREADY_UP_TO_DATE=0
               USED_MODEL="-"
+              FIX_SUMMARY=""
               ATTEMPT_NOTES=""
               PREV_FAILURE=""
 
@@ -836,6 +871,7 @@ jobs:
                     if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
                       SOLVED=1
                       USED_MODEL="$model"
+                      FIX_SUMMARY=$(extract_pr_summary "$LOG_FILE" || true)
                       break
                     else
                       TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error(\[E[0-9]+\])?:' | head -n 4 | tr '\r\n|' '   ' | cut -c1-220)
@@ -895,11 +931,6 @@ jobs:
               fi
 
               FILE_COUNT=$(git diff --name-only refs/upstream/master...HEAD | wc -l | tr -d ' ')
-              CHANGED_FILES=$(git diff --name-only refs/upstream/master...HEAD | head -n 15 | paste -sd ', ' -)
-              if [ "$FILE_COUNT" -gt 15 ]; then
-                CHANGED_FILES="${CHANGED_FILES}, and $((FILE_COUNT - 15)) more"
-              fi
-
               RAW_PR_TITLE="Fix #${ISSUE_NUM}: ${ISSUE_TITLE}"
               if [ "${#RAW_PR_TITLE}" -gt 70 ]; then
                 PR_TITLE=$(printf '%s' "${RAW_PR_TITLE:0:67}" | sed 's/ [^ ]*$//')
@@ -907,7 +938,10 @@ jobs:
                 PR_TITLE="$RAW_PR_TITLE"
               fi
 
-              PR_BODY=$(printf "## Summary\n- %s\n- Updated %s (%s file(s)).\n\nRefs #%s" "$ISSUE_TITLE" "$CHANGED_FILES" "$FILE_COUNT" "$ISSUE_NUM")
+              if [ -z "$FIX_SUMMARY" ]; then
+                FIX_SUMMARY="- Applied a targeted fix to resolve the underlying behavior."
+              fi
+              PR_BODY=$(printf "## Summary\n%s\n\nRefs #%s" "$FIX_SUMMARY" "$ISSUE_NUM")
 
               WORKFLOW_STRIPPED_ON_PUSH=0
               if [ "$SOLVED" -eq 1 ]; then
