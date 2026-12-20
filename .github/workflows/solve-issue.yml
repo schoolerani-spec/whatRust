@@ -12,9 +12,9 @@ on:
         required: false
         default: ""
       model_timeout:
-        description: "Minutes per model attempt (default 6)"
+        description: "Minutes per model attempt (default 10)"
         required: false
-        default: "6"
+        default: "10"
       skip_existing_branches:
         description: "Skip issues that already have a fix branch on your fork"
         type: boolean
@@ -180,9 +180,9 @@ jobs:
           ISSUE_TOTAL=$(printf '%s\n' $ISSUE_LIST | wc -l | tr -d ' ')
 
           TIMEOUT_MINS=$(printf '%s' "$RAW_TIMEOUT" | tr -cd '0-9')
-          [ -z "$TIMEOUT_MINS" ] && TIMEOUT_MINS=6
+          [ -z "$TIMEOUT_MINS" ] && TIMEOUT_MINS=10
           [ "$TIMEOUT_MINS" -lt 2 ] && TIMEOUT_MINS=2
-          [ "$TIMEOUT_MINS" -gt 20 ] && TIMEOUT_MINS=20
+          [ "$TIMEOUT_MINS" -gt 25 ] && TIMEOUT_MINS=25
 
           RANGE_START=""
           RANGE_END=""
@@ -246,6 +246,13 @@ jobs:
             FREE_MODELS="opencode/deepseek-v4.1-flash-free opencode/hy4-flash-free"
           fi
 
+          # Live OpenCode diagnostic header
+          echo "=== OpenCode Environment ==="
+          opencode --version 2>/dev/null || echo "opencode --version unavailable"
+          echo "Selected free models: ${FREE_MODELS}"
+          echo "Model timeout: ${TIMEOUT_MINS}m per attempt"
+          echo "============================"
+
           {
             echo "## Upstream Issue Solver Report"
             echo ""
@@ -262,6 +269,33 @@ jobs:
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+          diagnose_attempt() {
+            local log_file="$1"
+            local exit_code="$2"
+            local model="$3"
+            local bytes=0
+            if [ -f "$log_file" ]; then
+              bytes=$(wc -c < "$log_file" | tr -d ' ')
+            fi
+            if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
+              if [ "$bytes" -eq 0 ]; then
+                echo "TIMEOUT_EMPTY (${model} hung with 0 bytes of output — possible CLI/auth/endpoint stall)"
+              else
+                echo "TIMEOUT_ACTIVE (${model} timed out after ${bytes} bytes of output)"
+              fi
+            elif grep -qiE '401|unauthorized|not logged in|login required|api key' "$log_file" 2>/dev/null; then
+              echo "AUTH_ERROR (${model} auth/login required)"
+            elif grep -qiE '429|rate limit|quota|too many requests' "$log_file" 2>/dev/null; then
+              echo "RATE_LIMIT (${model} rate-limited)"
+            elif grep -qiE 'model.*not found|unknown model|invalid model' "$log_file" 2>/dev/null; then
+              echo "MODEL_UNAVAILABLE (${model} not found/unavailable)"
+            elif [ "$bytes" -eq 0 ]; then
+              echo "EMPTY_OUTPUT (${model} exited ${exit_code} with 0 bytes)"
+            else
+              echo "NO_EDITS (${model} exited ${exit_code}, ${bytes} bytes)"
+            fi
+          }
 
           push_branch_safe() {
             local target_branch="$1"
@@ -527,6 +561,7 @@ jobs:
                     EXIT_CODE=0
                     : > "$LOG_FILE"
 
+                    echo "::group::#${ISSUE_NUM} item #${SUB_NUM} — ${model} (timeout ${TIMEOUT_MINS}m)"
                     CURRENT_PROMPT="$SUB_PROMPT"
                     if [ -n "$PREV_FAILURE" ]; then
                       CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS ATTEMPT FAILED:\n%s\nFix the exact error above and apply a clean compiling patch now.\n' "$SUB_PROMPT" "$PREV_FAILURE")
@@ -534,6 +569,9 @@ jobs:
 
                     timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
                     tail -c 65536 "$LOG_FILE" || true
+                    DIAG=$(diagnose_attempt "$LOG_FILE" "$EXIT_CODE" "$SHORT_MODEL")
+                    echo "Diagnostic: ${DIAG}"
+                    echo "::endgroup::"
 
                     if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
                       git checkout "$CHECKPOINT_REF" -- .github/workflows 2>/dev/null || true
@@ -549,11 +587,13 @@ jobs:
                       break
                     fi
 
-                    if [ -z "$REAL_CHANGES" ] && [ "$EXIT_CODE" -ne 124 ] && [ "$EXIT_CODE" -ne 137 ]; then
+                    # Skip retry nudge if CLI hit auth, rate-limit, model-missing, or empty-timeout hang
+                    if [ -z "$REAL_CHANGES" ] && printf '%s' "$DIAG" | grep -qE '^(NO_EDITS)'; then
                       NUDGE_PROMPT=$(printf '%s\n\nCRITICAL: Your working tree has 0 edits. Skip all prose and immediately call your file-editing tool to implement this sub-item now, then verify with cargo check.' "$CURRENT_PROMPT")
                       : > "$LOG_FILE"
                       timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$NUDGE_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
                       tail -c 65536 "$LOG_FILE" || true
+                      DIAG=$(diagnose_attempt "$LOG_FILE" "$EXIT_CODE" "$SHORT_MODEL")
 
                       if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
                         git checkout "$CHECKPOINT_REF" -- .github/workflows 2>/dev/null || true
@@ -577,12 +617,7 @@ jobs:
                       fi
 
                       if CHECK_OUT=$(cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests 2>&1); then
-                        if [ "${RUN_TESTS}" != "true" ]; then
-                          ITEM_OK=1
-                          ITEM_MODEL="$model"
-                          LAST_USED_MODEL="$model"
-                          break
-                        elif TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
+                        if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
                           ITEM_OK=1
                           ITEM_MODEL="$model"
                           LAST_USED_MODEL="$model"
@@ -597,12 +632,9 @@ jobs:
                         PREV_FAILURE="${SHORT_MODEL} failed cargo check: ${CHECK_ERR}"
                         ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: cargo check failed; "
                       fi
-                    elif [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ]; then
-                      PREV_FAILURE="${SHORT_MODEL} timed out before applying edits — skip exploration and edit directly."
-                      ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: timed out; "
                     else
-                      PREV_FAILURE="${SHORT_MODEL} exited with 0 edits."
-                      ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: 0 edits; "
+                      PREV_FAILURE="${DIAG}"
+                      ITEM_NOTES="${ITEM_NOTES}${DIAG}; "
                     fi
 
                     git reset --hard "$CHECKPOINT_REF"
@@ -753,6 +785,7 @@ jobs:
                 EXIT_CODE=0
                 : > "$LOG_FILE"
 
+                echo "::group::#${ISSUE_NUM} — ${model} (timeout ${TIMEOUT_MINS}m)"
                 CURRENT_PROMPT="$BASE_PROMPT_TEXT"
                 if [ -n "$PREV_FAILURE" ]; then
                   CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS ATTEMPT FAILED:\n%s\nFix the exact error above and apply a clean compiling patch now.\n' "$BASE_PROMPT_TEXT" "$PREV_FAILURE")
@@ -760,6 +793,9 @@ jobs:
 
                 timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
                 tail -c 65536 "$LOG_FILE" || true
+                DIAG=$(diagnose_attempt "$LOG_FILE" "$EXIT_CODE" "$SHORT_MODEL")
+                echo "Diagnostic: ${DIAG}"
+                echo "::endgroup::"
 
                 if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
                   git checkout "$BASE_REF" -- .github/workflows 2>/dev/null || true
@@ -768,11 +804,12 @@ jobs:
 
                 REAL_CHANGES=$(git status --porcelain | grep -vE '^\?\? \.' || true)
 
-                if [ -z "$REAL_CHANGES" ] && [ "$EXIT_CODE" -ne 124 ] && [ "$EXIT_CODE" -ne 137 ] && ! grep -q 'ALREADY_FIXED:' "$LOG_FILE"; then
+                if [ -z "$REAL_CHANGES" ] && printf '%s' "$DIAG" | grep -qE '^(NO_EDITS)' && ! grep -q 'ALREADY_FIXED:' "$LOG_FILE"; then
                   NUDGE_PROMPT=$(printf '%s\n\nCRITICAL: Your working tree has 0 edits. Skip all prose and immediately call your file-editing tool to apply the fix now, then verify with cargo check.' "$CURRENT_PROMPT")
                   : > "$LOG_FILE"
                   timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$NUDGE_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
                   tail -c 65536 "$LOG_FILE" || true
+                  DIAG=$(diagnose_attempt "$LOG_FILE" "$EXIT_CODE" "$SHORT_MODEL")
 
                   if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
                     git checkout "$BASE_REF" -- .github/workflows 2>/dev/null || true
@@ -810,13 +847,9 @@ jobs:
                     PREV_FAILURE="${SHORT_MODEL} failed cargo check: ${CHECK_ERR}"
                     ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: cargo check failed (${CHECK_ERR}); "
                   fi
-                elif [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ]; then
-                  PREV_FAILURE="${SHORT_MODEL} timed out before editing files — skip exploration and edit immediately."
-                  ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: timed out before editing; "
                 else
-                  MODEL_REASON=$(tr '\r\n' ' ' < "$LOG_FILE" | sed -E 's/\x1b\[[0-9;]*m//g' | tr -s ' ' | tail -c 140 | tr '|' '/')
-                  PREV_FAILURE="${SHORT_MODEL} exited with 0 edits (${MODEL_REASON})"
-                  ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: 0 edits (${MODEL_REASON:-no output}); "
+                  PREV_FAILURE="${DIAG}"
+                  ATTEMPT_NOTES="${ATTEMPT_NOTES}${DIAG}; "
                 fi
 
                 git reset --hard "$BASE_REF"
