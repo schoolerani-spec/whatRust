@@ -1,0 +1,103 @@
+name: Detect Unclaimed Upstream Issues
+
+on:
+  workflow_dispatch: # Run manually from the Actions tab anytime
+  schedule:
+    - cron: '0 */6 * * *' # Runs automatically every 6 hours
+
+jobs:
+  scan-upstream:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write # Optional: only needed if you uncomment the issue-creation step
+
+    steps:
+      - name: Cross-reference upstream issues, PRs, and commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+          UPSTREAM_REPO: karem505/whatRust
+          FORK_REPO: ${{ github.repository }}
+        run: |
+          python3 - << 'EOF'
+          import os, re, json, urllib.request
+
+          token = os.environ["GH_TOKEN"]
+          upstream = os.environ["UPSTREAM_REPO"]
+          fork = os.environ["FORK_REPO"]
+
+          headers = {
+              "Authorization": f"Bearer {token}",
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "unclaimed-issue-scanner"
+          }
+
+          def fetch_all(url):
+              items = []
+              page = 1
+              while True:
+                  sep = "&" if "?" in url else "?"
+                  req = urllib.request.Request(f"{url}{sep}per_page=100&page={page}", headers=headers)
+                  with urllib.request.urlopen(req) as resp:
+                      data = json.loads(resp.read().decode())
+                  if not data:
+                      break
+                  items.extend(data)
+                  page += 1
+              return items
+
+          # 1. Fetch all open issues (excluding PRs) from upstream
+          raw_issues = fetch_all(f"https://github.com{upstream}/issues?state=open")
+          open_issues = [i for i in raw_issues if "pull_request" not in i]
+
+          # 2. Fetch all open PRs from upstream and inspect titles, bodies, branches, and commits
+          open_prs = fetch_all(f"https://github.com{upstream}/pulls?state=open")
+          claimed = set()
+
+          def extract_refs(text):
+              if not text:
+                  return
+              # Matches #123, issues/123, or branch patterns like fix-123 / pr-123
+              for m in re.findall(r'(?:#|issues/|fix[-_/]|issue[-_/])(\d+)', text, re.IGNORECASE):
+                  claimed.add(int(m))
+
+          for pr in open_prs:
+              extract_refs(pr.get("title", ""))
+              extract_refs(pr.get("body", ""))
+              extract_refs(pr.get("head", {}).get("ref", ""))
+              
+              # Also check commit messages inside each open PR
+              commits = fetch_all(pr["commits_url"])
+              for c in commits:
+                  extract_refs(c.get("commit", {}).get("message", ""))
+
+          # 3. Also check branches in your own fork so you skip issues you already started
+          fork_branches = fetch_all(f"https://github.com{fork}/branches")
+          for b in fork_branches:
+              extract_refs(b.get("name", ""))
+
+          # 4. Filter for truly unclaimed open issues
+          unclaimed = [i for i in open_issues if i["number"] not in claimed]
+
+          # 5. Write clean markdown table to GitHub Actions Job Summary
+          lines = [
+              f"## Unclaimed Open Issues in `{upstream}` ({len(unclaimed)} of {len(open_issues)} open)",
+              "",
+              "| Issue | Title | Labels | Created |",
+              "| :--- | :--- | :--- | :--- |"
+          ]
+          for i in unclaimed:
+              num = i["number"]
+              title = i["title"].replace("|", "\\|")
+              url = i["html_url"]
+              labels = ", ".join(f"`{l['name']}`" for l in i.get("labels", [])) or "-"
+              created = i["created_at"][:10]
+              lines.append(f"| [#{num}]({url}) | {title} | {labels} | {created} |")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "w") as f:
+                  f.write("\n".join(lines) + "\n")
+
+          print("\n".join(lines))
+          EOF
