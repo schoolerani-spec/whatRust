@@ -457,7 +457,9 @@ jobs:
                 SUB_SOLVED=0
                 SUB_FAILED=0
                 SUB_CHECKLIST=""
+                SUMMARY_BULLETS=""
                 LAST_USED_MODEL="-"
+                LAST_TEST_SUMMARY=""
                 WORKFLOW_STRIPPED_ON_PUSH=0
                 TIMED_OUT_EARLY=0
                 IDX=0
@@ -568,10 +570,17 @@ jobs:
                       fi
 
                       if CHECK_OUT=$(cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests 2>&1); then
-                        if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
+                        if [ "${RUN_TESTS}" != "true" ]; then
                           ITEM_OK=1
                           ITEM_MODEL="$model"
                           LAST_USED_MODEL="$model"
+                          LAST_TEST_SUMMARY="cargo check passed"
+                          break
+                        elif TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
+                          ITEM_OK=1
+                          ITEM_MODEL="$model"
+                          LAST_USED_MODEL="$model"
+                          LAST_TEST_SUMMARY=$(printf '%s\n' "$TEST_OUT" | grep -E 'test result:' | tail -n 1 | sed -E 's/.*test result: ok\. ([0-9]+ passed; [0-9]+ failed).*/cargo test (\1)/' || echo "cargo test passed")
                           break
                         else
                           TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
@@ -613,6 +622,7 @@ jobs:
                         echo "::warning::Progressive push failed for #${ISSUE_NUM} item #${SUB_NUM}; will retry at final push."
                       fi
                       SUB_SOLVED=$((SUB_SOLVED + 1))
+                      SUMMARY_BULLETS=$(printf '%s\n- Implemented #%s: %s.' "$SUMMARY_BULLETS" "$SUB_NUM" "$CLEAN_SUB")
                       SUB_CHECKLIST=$(printf '%s\n- [x] #%s %s' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
                       echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Solved & pushed | \`${ITEM_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
                     else
@@ -642,30 +652,30 @@ jobs:
                 fi
 
                 if [ "$SUB_FAILED" -eq 0 ]; then
-                  CLOSING_KW="Fixes"
+                  REF_LINE="Refs #${ISSUE_NUM}"
                 else
-                  CLOSING_KW="Part of"
+                  REF_LINE="Part of #${ISSUE_NUM}"
                 fi
 
                 FILE_COUNT=$(git diff --name-only refs/upstream/master...HEAD | wc -l | tr -d ' ')
-                CHANGED_FILES=$(git diff --name-only refs/upstream/master...HEAD | head -n 15 | sed 's/^/- /')
+                CHANGED_FILES=$(git diff --name-only refs/upstream/master...HEAD | head -n 15 | paste -sd ', ' -)
                 if [ "$FILE_COUNT" -gt 15 ]; then
-                  CHANGED_FILES=$(printf '%s\n- ...and %s more file(s)' "$CHANGED_FILES" "$((FILE_COUNT - 15))")
+                  CHANGED_FILES="${CHANGED_FILES}, and $((FILE_COUNT - 15)) more"
                 fi
 
-                VERIFY_NOTE="Verified with cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests"
+                VERIFY_DETAIL="cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests"
                 if [ "${RUN_TESTS}" = "true" ]; then
-                  VERIFY_NOTE="${VERIFY_NOTE} and cargo test --manifest-path ${CARGO_PATH} --lib --bins --tests"
+                  VERIFY_DETAIL="${VERIFY_DETAIL} and ${LAST_TEST_SUMMARY:-cargo test}"
                 fi
 
-                RAW_PR_TITLE="${CLOSING_KW} #${ISSUE_NUM}: ${ISSUE_TITLE} (${SUB_SOLVED}/${SUBITEM_COUNT} items)"
+                RAW_PR_TITLE="Fix #${ISSUE_NUM}: ${ISSUE_TITLE} (${SUB_SOLVED}/${SUBITEM_COUNT} items)"
                 if [ "${#RAW_PR_TITLE}" -gt 70 ]; then
                   PR_TITLE=$(printf '%s' "${RAW_PR_TITLE:0:67}" | sed 's/ [^ ]*$//')
                 else
                   PR_TITLE="$RAW_PR_TITLE"
                 fi
 
-                PR_BODY=$(printf "## Summary\n- %s %s#%s (%s/%s sub-items completed)\n\n## Sub-Item Progress%s\n\n## Changed Files\n%s\n\n## Verification\n- %s." "$CLOSING_KW" "$UPSTREAM" "$ISSUE_NUM" "$SUB_SOLVED" "$SUBITEM_COUNT" "$SUB_CHECKLIST" "$CHANGED_FILES" "$VERIFY_NOTE")
+                PR_BODY=$(printf "## Summary%s\n- Updated %s (%s file(s)).\n\n## Sub-Item Progress%s\n\n## Verification\n- Ubuntu Linux (GitHub Actions): %s passed.\n- Windows and macOS not tested locally.\n\n%s" "$SUMMARY_BULLETS" "$CHANGED_FILES" "$FILE_COUNT" "$SUB_CHECKLIST" "$VERIFY_DETAIL" "$REF_LINE")
 
                 FINAL_PUSH_RC=0
                 push_branch_safe "$BRANCH" || FINAL_PUSH_RC=$?
@@ -682,7 +692,7 @@ jobs:
                 ENCODED_BODY=$(jq -rn --arg v "$PR_BODY" '$v|@uri')
                 PR_URL="${PR_BASE_URL}&title=${ENCODED_TITLE}&body=${ENCODED_BODY}"
 
-                STATUS_LABEL="${CLOSING_KW} #${ISSUE_NUM} (${SUB_SOLVED}/${SUBITEM_COUNT} items)"
+                STATUS_LABEL="${REF_LINE} (${SUB_SOLVED}/${SUBITEM_COUNT} items)"
                 [ "$TIMED_OUT_EARLY" -eq 1 ] && STATUS_LABEL="${STATUS_LABEL} (stopped at timeout guard)"
                 [ "$WORKFLOW_STRIPPED_ON_PUSH" -eq 1 ] && STATUS_LABEL="${STATUS_LABEL} (workflow edits excluded)"
 
@@ -729,6 +739,7 @@ jobs:
               SOLVED=0
               ALREADY_UP_TO_DATE=0
               USED_MODEL="-"
+              TEST_SUMMARY=""
               ATTEMPT_NOTES=""
               PREV_FAILURE=""
 
@@ -781,9 +792,15 @@ jobs:
 
                   CHECK_ERR=""
                   if CHECK_OUT=$(cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests 2>&1); then
-                    if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
+                    if [ "${RUN_TESTS}" != "true" ]; then
                       SOLVED=1
                       USED_MODEL="$model"
+                      TEST_SUMMARY="cargo check passed"
+                      break
+                    elif TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
+                      SOLVED=1
+                      USED_MODEL="$model"
+                      TEST_SUMMARY=$(printf '%s\n' "$TEST_OUT" | grep -E 'test result:' | tail -n 1 | sed -E 's/.*test result: ok\. ([0-9]+ passed; [0-9]+ failed).*/cargo test (\1)/' || echo "cargo test passed")
                       break
                     else
                       TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
@@ -819,6 +836,7 @@ jobs:
                 if cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests >/dev/null 2>&1; then
                   if [ "${RUN_TESTS}" != "true" ] || cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast >/dev/null 2>&1; then
                     ALREADY_UP_TO_DATE=1
+                    TEST_SUMMARY="cargo check passed"
                   fi
                 fi
               fi
@@ -847,14 +865,14 @@ jobs:
               fi
 
               FILE_COUNT=$(git diff --name-only refs/upstream/master...HEAD | wc -l | tr -d ' ')
-              CHANGED_FILES=$(git diff --name-only refs/upstream/master...HEAD | head -n 15 | sed 's/^/- /')
+              CHANGED_FILES=$(git diff --name-only refs/upstream/master...HEAD | head -n 15 | paste -sd ', ' -)
               if [ "$FILE_COUNT" -gt 15 ]; then
-                CHANGED_FILES=$(printf '%s\n- ...and %s more file(s)' "$CHANGED_FILES" "$((FILE_COUNT - 15))")
+                CHANGED_FILES="${CHANGED_FILES}, and $((FILE_COUNT - 15)) more"
               fi
 
-              VERIFY_NOTE="Verified with cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests"
+              VERIFY_DETAIL="cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests"
               if [ "${RUN_TESTS}" = "true" ]; then
-                VERIFY_NOTE="${VERIFY_NOTE} and cargo test --manifest-path ${CARGO_PATH} --lib --bins --tests"
+                VERIFY_DETAIL="${VERIFY_DETAIL} and ${TEST_SUMMARY:-cargo test}"
               fi
 
               RAW_PR_TITLE="Fix #${ISSUE_NUM}: ${ISSUE_TITLE}"
@@ -864,7 +882,7 @@ jobs:
                 PR_TITLE="$RAW_PR_TITLE"
               fi
 
-              PR_BODY=$(printf "## Summary\n- Fixes %s#%s (%s)\n\n## Changed Files\n%s\n\n## Verification\n- %s." "$UPSTREAM" "$ISSUE_NUM" "$ISSUE_TITLE" "$CHANGED_FILES" "$VERIFY_NOTE")
+              PR_BODY=$(printf "## Summary\n- %s\n- Updated %s (%s file(s)).\n\n## Verification\n- Ubuntu Linux (GitHub Actions): %s passed.\n- Windows and macOS not tested locally.\n\nRefs #%s" "$ISSUE_TITLE" "$CHANGED_FILES" "$FILE_COUNT" "$VERIFY_DETAIL" "$ISSUE_NUM")
 
               WORKFLOW_STRIPPED_ON_PUSH=0
               if [ "$SOLVED" -eq 1 ]; then
