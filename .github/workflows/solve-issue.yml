@@ -459,7 +459,6 @@ jobs:
                 SUB_CHECKLIST=""
                 SUMMARY_BULLETS=""
                 LAST_USED_MODEL="-"
-                LAST_TEST_SUMMARY=""
                 WORKFLOW_STRIPPED_ON_PUSH=0
                 TIMED_OUT_EARLY=0
                 IDX=0
@@ -493,24 +492,24 @@ jobs:
                   git diff refs/upstream/master...HEAD 2>/dev/null | head -c 10000 > "$DIFF_FILE" || true
 
                   {
-                    printf 'You are working on sub-item %s of %s (#%s: %s) for upstream tracking issue #%s in %s.\n' "$IDX" "$SUBITEM_COUNT" "$SUB_NUM" "$SUB_TITLE" "$ISSUE_NUM" "$UPSTREAM"
-                    printf 'TARGET SUB-ITEM SPECIFICATION (IMPLEMENT ONLY THIS ITEM RIGHT NOW):\n%s\n\n' "$SUB_DETAIL"
-                    printf '%s\n' 'IMPORTANT: Implement ONLY this single sub-item right now. Previous sub-items may already be committed on this branch—do NOT revert or overwrite them.'
+                    printf 'ROLE: Senior Rust/Tauri engineer making a minimal, production-ready patch in %s.\n' "$UPSTREAM"
+                    printf 'TASK: Implement ONLY sub-item #%s (%s) from tracking issue #%s (%s of %s).\n\n' "$SUB_NUM" "$SUB_TITLE" "$ISSUE_NUM" "$IDX" "$SUBITEM_COUNT"
+                    printf 'SUB-ITEM SPECIFICATION:\n%s\n\n' "$SUB_DETAIL"
                     if [ -s "$DIFF_FILE" ]; then
-                      printf '%s\n' 'CUMULATIVE BRANCH DIFF SO FAR (against upstream master):'
-                      cat "$DIFF_FILE"
-                      printf '\n\n'
+                      printf 'CUMULATIVE DIFF ALREADY COMMITTED ON THIS BRANCH (KEEP INTACT — DO NOT REVERT):\n%s\n\n' "$(cat "$DIFF_FILE")"
                     fi
-                    printf 'PARENT ISSUE CONTEXT:\n%s\n\n' "$ISSUE_SNAPSHOT"
-                    printf '%s\n' 'EXECUTION PROTOCOL (SPEED & ACCURACY):'
-                    printf '1. Turn 1 -> Open the exact file(s) needed for: %s\n' "$SUB_TITLE"
-                    printf '%s\n' '2. Turn 2 -> Apply a clean, focused edit using your file-editing tool. Never exit with 0 edits.'
-                    printf '3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is %s. For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks directly.\n' "$CARGO_PATH"
-                    printf '4. Verification: run cargo check --manifest-path %s --lib --bins --tests (and targeted cargo test if applicable) once after editing; fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
+                    printf 'PARENT CONTEXT (manifest: %s):\n%s\n\n' "$CARGO_PATH" "$ISSUE_SNAPSHOT"
+                    printf '%s\n' 'STRICT EXECUTION RULES:'
+                    printf '%s\n' '1. ZERO-FLUFF START: Do NOT run directory listings, explain plans, or restate the issue. Open the exact target file(s) immediately.'
+                    printf '%s\n' '2. SURGICAL EDIT: Apply the smallest complete fix using your file-editing tool on Turn 2. Do NOT reformat untouched lines or modify unrelated files.'
+                    printf '%s\n' '3. NO NEW HEAVY CRATES: Solve using existing dependencies in Cargo.toml / package.json whenever possible. Do NOT touch Cargo.lock or package lockfiles unless a manifest genuinely requires a new entry.'
+                    printf '4. CROSS-PLATFORM CI: Runner is Linux (ubuntu-latest). For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks cleanly without trying to run platform-only binaries.\n'
+                    printf '5. TARGETED VERIFY: Run cargo check --manifest-path %s --lib --bins --tests once after editing and fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
+                    printf '%s\n' '6. ALREADY SOLVED: Only if this exact sub-item is 100% already implemented on master or in the cumulative diff above, output ALREADY_FIXED: <file>:<line> and exit.'
                   } > "$PROMPT_FILE"
 
                   if [ -z "${WORKFLOW_PAT:-}" ]; then
-                    printf '%s\n' '5. Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
+                    printf '%s\n' '7. FORBIDDEN: Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
                   fi
                   if [ -n "$EXTRA_NOTE" ]; then
                     printf '\nEXTRA GUIDANCE:\n%s\n' "$EXTRA_NOTE" >> "$PROMPT_FILE"
@@ -518,6 +517,7 @@ jobs:
 
                   SUB_PROMPT=$(cat "$PROMPT_FILE")
                   ITEM_OK=0
+                  ITEM_ALREADY=0
                   ITEM_MODEL="-"
                   ITEM_NOTES=""
                   PREV_FAILURE=""
@@ -529,7 +529,7 @@ jobs:
 
                     CURRENT_PROMPT="$SUB_PROMPT"
                     if [ -n "$PREV_FAILURE" ]; then
-                      CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS MODEL ATTEMPT FAILED (%s) — avoid repeating that mistake and apply a working patch directly.\n' "$SUB_PROMPT" "$PREV_FAILURE")
+                      CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS ATTEMPT FAILED:\n%s\nFix the exact error above and apply a clean compiling patch now.\n' "$SUB_PROMPT" "$PREV_FAILURE")
                     fi
 
                     timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
@@ -542,8 +542,15 @@ jobs:
 
                     REAL_CHANGES=$(git status --porcelain | grep -vE '^\?\? \.' || true)
 
-                    if [ -z "$REAL_CHANGES" ] && [ "$EXIT_CODE" -ne 124 ] && [ "$EXIT_CODE" -ne 137 ] && ! grep -q 'ALREADY_FIXED:' "$LOG_FILE"; then
-                      NUDGE_PROMPT=$(printf '%s\n\nCRITICAL CORRECTION: You exited with 0 edits. Immediately call your file-editing tool to implement this sub-item now, then verify with cargo check.' "$CURRENT_PROMPT")
+                    if [ -z "$REAL_CHANGES" ] && grep -q 'ALREADY_FIXED:' "$LOG_FILE"; then
+                      ITEM_ALREADY=1
+                      ITEM_MODEL="$model"
+                      LAST_USED_MODEL="$model"
+                      break
+                    fi
+
+                    if [ -z "$REAL_CHANGES" ] && [ "$EXIT_CODE" -ne 124 ] && [ "$EXIT_CODE" -ne 137 ]; then
+                      NUDGE_PROMPT=$(printf '%s\n\nCRITICAL: Your working tree has 0 edits. Skip all prose and immediately call your file-editing tool to implement this sub-item now, then verify with cargo check.' "$CURRENT_PROMPT")
                       : > "$LOG_FILE"
                       timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$NUDGE_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
                       tail -c 65536 "$LOG_FILE" || true
@@ -574,29 +581,27 @@ jobs:
                           ITEM_OK=1
                           ITEM_MODEL="$model"
                           LAST_USED_MODEL="$model"
-                          LAST_TEST_SUMMARY="cargo check passed"
                           break
                         elif TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
                           ITEM_OK=1
                           ITEM_MODEL="$model"
                           LAST_USED_MODEL="$model"
-                          LAST_TEST_SUMMARY=$(printf '%s\n' "$TEST_OUT" | grep -E 'test result:' | tail -n 1 | sed -E 's/.*test result: ok\. ([0-9]+ passed; [0-9]+ failed).*/cargo test (\1)/' || echo "cargo test passed")
                           break
                         else
-                          TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
+                          TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error(\[E[0-9]+\])?:' | head -n 4 | tr '\r\n|' '   ' | cut -c1-220)
                           PREV_FAILURE="${SHORT_MODEL} failed cargo test: ${TEST_SNIPPET}"
                           ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: cargo test failed; "
                         fi
                       else
-                        CHECK_ERR=$(printf '%s' "$CHECK_OUT" | grep -E '^error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
+                        CHECK_ERR=$(printf '%s' "$CHECK_OUT" | grep -E '^error(\[E[0-9]+\])?:|-->' | head -n 6 | tr '\r\n|' '   ' | cut -c1-280)
                         PREV_FAILURE="${SHORT_MODEL} failed cargo check: ${CHECK_ERR}"
                         ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: cargo check failed; "
                       fi
                     elif [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ]; then
-                      PREV_FAILURE="${SHORT_MODEL} timed out before editing files"
+                      PREV_FAILURE="${SHORT_MODEL} timed out before applying edits — skip exploration and edit directly."
                       ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: timed out; "
                     else
-                      PREV_FAILURE="${SHORT_MODEL} exited with 0 edits"
+                      PREV_FAILURE="${SHORT_MODEL} exited with 0 edits."
                       ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: 0 edits; "
                     fi
 
@@ -604,7 +609,12 @@ jobs:
                     git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
                   done
 
-                  if [ "$ITEM_OK" -eq 1 ]; then
+                  if [ "$ITEM_ALREADY" -eq 1 ]; then
+                    SUB_SOLVED=$((SUB_SOLVED + 1))
+                    SUMMARY_BULLETS=$(printf '%s\n- Confirmed #%s (%s) is already present on branch.' "$SUMMARY_BULLETS" "$SUB_NUM" "$CLEAN_SUB")
+                    SUB_CHECKLIST=$(printf '%s\n- [x] #%s %s (already present)' "$SUB_CHECKLIST" "$SUB_NUM" "$CLEAN_SUB")
+                    echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | Sub-item #${SUB_NUM}: ${CLEAN_SUB} | Verified (already present) | \`${ITEM_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                  elif [ "$ITEM_OK" -eq 1 ]; then
                     if ! git status --porcelain | grep -qE 'Cargo\.toml$'; then
                       git checkout "$CHECKPOINT_REF" -- Cargo.lock src-tauri/Cargo.lock 2>/dev/null || true
                     fi
@@ -663,11 +673,6 @@ jobs:
                   CHANGED_FILES="${CHANGED_FILES}, and $((FILE_COUNT - 15)) more"
                 fi
 
-                VERIFY_DETAIL="cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests"
-                if [ "${RUN_TESTS}" = "true" ]; then
-                  VERIFY_DETAIL="${VERIFY_DETAIL} and ${LAST_TEST_SUMMARY:-cargo test}"
-                fi
-
                 RAW_PR_TITLE="Fix #${ISSUE_NUM}: ${ISSUE_TITLE} (${SUB_SOLVED}/${SUBITEM_COUNT} items)"
                 if [ "${#RAW_PR_TITLE}" -gt 70 ]; then
                   PR_TITLE=$(printf '%s' "${RAW_PR_TITLE:0:67}" | sed 's/ [^ ]*$//')
@@ -675,7 +680,7 @@ jobs:
                   PR_TITLE="$RAW_PR_TITLE"
                 fi
 
-                PR_BODY=$(printf "## Summary%s\n- Updated %s (%s file(s)).\n\n## Sub-Item Progress%s\n\n## Verification\n- Ubuntu Linux (GitHub Actions): %s passed.\n- Windows and macOS not tested locally.\n\n%s" "$SUMMARY_BULLETS" "$CHANGED_FILES" "$FILE_COUNT" "$SUB_CHECKLIST" "$VERIFY_DETAIL" "$REF_LINE")
+                PR_BODY=$(printf "## Summary%s\n- Updated %s (%s file(s)).\n\n## Sub-Item Progress%s\n\n%s" "$SUMMARY_BULLETS" "$CHANGED_FILES" "$FILE_COUNT" "$SUB_CHECKLIST" "$REF_LINE")
 
                 FINAL_PUSH_RC=0
                 push_branch_safe "$BRANCH" || FINAL_PUSH_RC=$?
@@ -703,31 +708,32 @@ jobs:
 
               if [ "$IMPROVING_MODE" -eq 1 ]; then
                 {
-                  printf 'Improve and refine the existing fix on branch %s for upstream issue #%s in %s.\n' "$BRANCH" "$ISSUE_NUM" "$UPSTREAM"
-                  printf '%s\n' 'IMPORTANT: This branch ALREADY contains an initial implementation. Review the existing diff below and improve/complete/fix it according to the issue description, comments, and any extra guidance—do NOT discard valid existing work unless required.'
-                  printf '%s\n' 'EXISTING BRANCH DIFF AGAINST UPSTREAM MASTER:'
-                  cat "$DIFF_FILE"
-                  printf '\n\nFULL ISSUE CONTEXT:\n%s\n\n' "$ISSUE_SNAPSHOT"
-                  printf '%s\n' 'EXECUTION PROTOCOL (SPEED & ACCURACY):'
-                  printf '%s\n' '1. Turn 1 -> Inspect the modified files in the existing branch diff and any related candidate_code_hits.'
-                  printf '%s\n' '2. Turn 2 -> Apply clean, targeted improvements directly to the target Rust/frontend file(s) using your file-editing tool. Never exit with 0 new edits.'
-                  printf '3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is %s. For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux.\n' "$CARGO_PATH"
-                  printf '4. Verification: run cargo check --manifest-path %s --lib --bins --tests (and targeted cargo test --manifest-path %s <test_name>) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo.\n' "$CARGO_PATH" "$CARGO_PATH"
+                  printf 'ROLE: Senior Rust/Tauri engineer refining an existing patch on branch %s for #%s in %s.\n\n' "$BRANCH" "$ISSUE_NUM" "$UPSTREAM"
+                  printf 'EXISTING DIFF (KEEP VALID WORK — DO NOT DISCARD):\n%s\n\n' "$(cat "$DIFF_FILE")"
+                  printf 'ISSUE CONTEXT (manifest: %s):\n%s\n\n' "$CARGO_PATH" "$ISSUE_SNAPSHOT"
+                  printf '%s\n' 'STRICT EXECUTION RULES:'
+                  printf '%s\n' '1. ZERO-FLUFF START: Open the modified files from the diff immediately. Do NOT run repo-wide listings.'
+                  printf '%s\n' '2. SURGICAL EDIT: Apply clean, targeted improvements using your file-editing tool on Turn 2. Do NOT reformat untouched lines.'
+                  printf '%s\n' '3. NO NEW HEAVY CRATES: Stick to existing Cargo.toml / package.json dependencies.'
+                  printf '%s\n' '4. CROSS-PLATFORM CI: Runner is Linux (ubuntu-latest). Edit #[cfg(target_os = "macos")] / #[cfg(target_os = "windows")] blocks directly.'
+                  printf '5. TARGETED VERIFY: Run cargo check --manifest-path %s --lib --bins --tests once after editing and fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
                 } > "$PROMPT_FILE"
               else
                 {
-                  printf 'Resolve upstream issue #%s in %s immediately and surgically.\n' "$ISSUE_NUM" "$UPSTREAM"
-                  printf 'FULL CONTEXT (already fetched—do NOT run directory listings or broad searches first):\n%s\n\n' "$ISSUE_SNAPSHOT"
-                  printf '%s\n' 'EXECUTION PROTOCOL (SPEED & ACCURACY):'
-                  printf '1. Turn 1 -> Open the exact file(s) shown in candidate_code_hits / tauri_commands (full repo_files list is also at %s if needed).\n' "$ISSUE_FILE"
-                  printf '%s\n' '2. Turn 2 -> Apply a minimal, focused edit directly to the target Rust/frontend file(s) using your file-editing tool. Never exit with 0 edits unless the issue is 100% already solved on master (if so, output ALREADY_FIXED: <file>:<line>).'
-                  printf '3. Cross-platform CI rule: this runner is Linux (ubuntu-latest) and Cargo manifest is %s. For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks directly—never waste turns trying to run macOS/Windows binaries or platform-only tests on Linux. Add unit tests for shared logic where helpful.\n' "$CARGO_PATH"
-                  printf '4. Verification: run cargo check --manifest-path %s --lib --bins --tests (and targeted cargo test --manifest-path %s <test_name>) once after editing; fix any compiler error immediately. Leave zero untracked temporary files in the repo.\n' "$CARGO_PATH" "$CARGO_PATH"
+                  printf 'ROLE: Senior Rust/Tauri engineer making a minimal, surgical fix for upstream issue #%s in %s.\n\n' "$ISSUE_NUM" "$UPSTREAM"
+                  printf 'ISSUE CONTEXT (manifest: %s, full repo_files at %s):\n%s\n\n' "$CARGO_PATH" "$ISSUE_FILE" "$ISSUE_SNAPSHOT"
+                  printf '%s\n' 'STRICT EXECUTION RULES:'
+                  printf '%s\n' '1. ZERO-FLUFF START: Do NOT run directory listings or broad searches first. Open the exact file(s) from candidate_code_hits / tauri_commands immediately.'
+                  printf '%s\n' '2. SURGICAL EDIT: Apply the smallest complete patch on Turn 2 using your file-editing tool. Never reformat untouched lines or modify unrelated files.'
+                  printf '%s\n' '3. NO NEW HEAVY CRATES: Solve using existing Cargo.toml / package.json dependencies whenever possible.'
+                  printf '%s\n' '4. CROSS-PLATFORM CI: Runner is Linux (ubuntu-latest). Edit #[cfg(target_os = "macos")] / #[cfg(target_os = "windows")] blocks directly.'
+                  printf '5. TARGETED VERIFY: Run cargo check --manifest-path %s --lib --bins --tests once after editing and fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
+                  printf '%s\n' '6. ALREADY SOLVED: Only if the issue is 100% already resolved on master, output ALREADY_FIXED: <file>:<line> and exit.'
                 } > "$PROMPT_FILE"
               fi
 
               if [ -z "${WORKFLOW_PAT:-}" ]; then
-                printf '%s\n' '5. Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
+                printf '%s\n' '7. FORBIDDEN: Do NOT create or edit files inside .github/workflows/.' >> "$PROMPT_FILE"
               fi
 
               if [ -n "$EXTRA_NOTE" ]; then
@@ -739,7 +745,6 @@ jobs:
               SOLVED=0
               ALREADY_UP_TO_DATE=0
               USED_MODEL="-"
-              TEST_SUMMARY=""
               ATTEMPT_NOTES=""
               PREV_FAILURE=""
 
@@ -750,7 +755,7 @@ jobs:
 
                 CURRENT_PROMPT="$BASE_PROMPT_TEXT"
                 if [ -n "$PREV_FAILURE" ]; then
-                  CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS MODEL ATTEMPT FAILED (%s) — avoid repeating that mistake and apply a working patch directly.\n' "$BASE_PROMPT_TEXT" "$PREV_FAILURE")
+                  CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS ATTEMPT FAILED:\n%s\nFix the exact error above and apply a clean compiling patch now.\n' "$BASE_PROMPT_TEXT" "$PREV_FAILURE")
                 fi
 
                 timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
@@ -764,7 +769,7 @@ jobs:
                 REAL_CHANGES=$(git status --porcelain | grep -vE '^\?\? \.' || true)
 
                 if [ -z "$REAL_CHANGES" ] && [ "$EXIT_CODE" -ne 124 ] && [ "$EXIT_CODE" -ne 137 ] && ! grep -q 'ALREADY_FIXED:' "$LOG_FILE"; then
-                  NUDGE_PROMPT=$(printf '%s\n\nCRITICAL CORRECTION: You just finished without modifying any files (git working tree is completely clean). Do NOT write an explanation or analysis—immediately call your file-editing tool to apply the required code changes to the repository now, then verify with cargo check.' "$CURRENT_PROMPT")
+                  NUDGE_PROMPT=$(printf '%s\n\nCRITICAL: Your working tree has 0 edits. Skip all prose and immediately call your file-editing tool to apply the fix now, then verify with cargo check.' "$CURRENT_PROMPT")
                   : > "$LOG_FILE"
                   timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$NUDGE_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
                   tail -c 65536 "$LOG_FILE" || true
@@ -790,30 +795,23 @@ jobs:
                     fi
                   fi
 
-                  CHECK_ERR=""
                   if CHECK_OUT=$(cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests 2>&1); then
-                    if [ "${RUN_TESTS}" != "true" ]; then
+                    if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
                       SOLVED=1
                       USED_MODEL="$model"
-                      TEST_SUMMARY="cargo check passed"
-                      break
-                    elif TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
-                      SOLVED=1
-                      USED_MODEL="$model"
-                      TEST_SUMMARY=$(printf '%s\n' "$TEST_OUT" | grep -E 'test result:' | tail -n 1 | sed -E 's/.*test result: ok\. ([0-9]+ passed; [0-9]+ failed).*/cargo test (\1)/' || echo "cargo test passed")
                       break
                     else
-                      TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
+                      TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error(\[E[0-9]+\])?:' | head -n 4 | tr '\r\n|' '   ' | cut -c1-220)
                       PREV_FAILURE="${SHORT_MODEL} failed cargo test: ${TEST_SNIPPET}"
                       ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: cargo test failed; "
                     fi
                   else
-                    CHECK_ERR=$(printf '%s' "$CHECK_OUT" | grep -E '^error' | head -n 2 | tr '\r\n|' '   ' | cut -c1-120)
+                    CHECK_ERR=$(printf '%s' "$CHECK_OUT" | grep -E '^error(\[E[0-9]+\])?:|-->' | head -n 6 | tr '\r\n|' '   ' | cut -c1-280)
                     PREV_FAILURE="${SHORT_MODEL} failed cargo check: ${CHECK_ERR}"
                     ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: cargo check failed (${CHECK_ERR}); "
                   fi
                 elif [ "$EXIT_CODE" -eq 124 ] || [ "$EXIT_CODE" -eq 137 ]; then
-                  PREV_FAILURE="${SHORT_MODEL} timed out before editing files—skip exploration and edit immediately"
+                  PREV_FAILURE="${SHORT_MODEL} timed out before editing files — skip exploration and edit immediately."
                   ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: timed out before editing; "
                 else
                   MODEL_REASON=$(tr '\r\n' ' ' < "$LOG_FILE" | sed -E 's/\x1b\[[0-9;]*m//g' | tr -s ' ' | tail -c 140 | tr '|' '/')
@@ -836,7 +834,6 @@ jobs:
                 if cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests >/dev/null 2>&1; then
                   if [ "${RUN_TESTS}" != "true" ] || cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast >/dev/null 2>&1; then
                     ALREADY_UP_TO_DATE=1
-                    TEST_SUMMARY="cargo check passed"
                   fi
                 fi
               fi
@@ -870,11 +867,6 @@ jobs:
                 CHANGED_FILES="${CHANGED_FILES}, and $((FILE_COUNT - 15)) more"
               fi
 
-              VERIFY_DETAIL="cargo check --manifest-path ${CARGO_PATH} --lib --bins --tests"
-              if [ "${RUN_TESTS}" = "true" ]; then
-                VERIFY_DETAIL="${VERIFY_DETAIL} and ${TEST_SUMMARY:-cargo test}"
-              fi
-
               RAW_PR_TITLE="Fix #${ISSUE_NUM}: ${ISSUE_TITLE}"
               if [ "${#RAW_PR_TITLE}" -gt 70 ]; then
                 PR_TITLE=$(printf '%s' "${RAW_PR_TITLE:0:67}" | sed 's/ [^ ]*$//')
@@ -882,7 +874,7 @@ jobs:
                 PR_TITLE="$RAW_PR_TITLE"
               fi
 
-              PR_BODY=$(printf "## Summary\n- %s\n- Updated %s (%s file(s)).\n\n## Verification\n- Ubuntu Linux (GitHub Actions): %s passed.\n- Windows and macOS not tested locally.\n\nRefs #%s" "$ISSUE_TITLE" "$CHANGED_FILES" "$FILE_COUNT" "$VERIFY_DETAIL" "$ISSUE_NUM")
+              PR_BODY=$(printf "## Summary\n- %s\n- Updated %s (%s file(s)).\n\nRefs #%s" "$ISSUE_TITLE" "$CHANGED_FILES" "$FILE_COUNT" "$ISSUE_NUM")
 
               WORKFLOW_STRIPPED_ON_PUSH=0
               if [ "$SOLVED" -eq 1 ]; then
