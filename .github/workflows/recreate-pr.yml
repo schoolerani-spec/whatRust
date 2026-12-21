@@ -1,4 +1,4 @@
-name: Recreate Closed PR Branch for whatRust
+name: Recreate Closed PR Branch
 
 on:
   workflow_dispatch:
