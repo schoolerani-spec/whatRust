@@ -13,11 +13,10 @@ jobs:
       issues: write # Optional: only needed if you add an issue-creation step
 
     steps:
-      - name: Cross-reference upstream issues, PRs, and commits
+      - name: Cross-reference upstream issues against open and merged PRs
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_REPO: karem505/whatRust
-          FORK_REPO: ${{ github.repository }}
           CHECK_PR_COMMITS: "true"
         run: |
           python3 - << 'EOF'
@@ -31,7 +30,6 @@ jobs:
 
           token = os.environ["GH_TOKEN"]
           upstream = os.environ["UPSTREAM_REPO"].strip("/")
-          fork = os.environ["FORK_REPO"].strip("/")
           check_pr_commits = os.environ.get("CHECK_PR_COMMITS", "true").lower() == "true"
 
           API = "https://api.github.com"
@@ -80,19 +78,26 @@ jobs:
                   url = parse_next_link(link_header)
               return items
 
-          # 1. Fetch open issues (excluding PRs) from upstream
+          # 1. Fetch all open issues (excluding PRs) from upstream
           raw_issues = fetch_all(f"{API}/repos/{upstream}/issues", {"state": "open", "per_page": 100})
           open_issues = [i for i in raw_issues if "pull_request" not in i]
 
-          # 2. Fetch open PRs and inspect titles, bodies, head refs, and (optionally) commits
-          open_prs = fetch_all(f"{API}/repos/{upstream}/pulls", {"state": "open", "per_page": 100})
-          claimed = set()
+          # 2. Fetch ALL PRs (open + closed), then keep only OPEN or MERGED (skip closed-unmerged)
+          all_prs = fetch_all(f"{API}/repos/{upstream}/pulls", {"state": "all", "per_page": 100})
+          active_or_merged_prs = [
+              pr for pr in all_prs
+              if pr.get("state") == "open" or pr.get("merged_at") is not None
+          ]
 
+          claimed = set()
           ref_pattern = re.compile(
               r'(?:(?<=^)|(?<=[\s(\[#/]))(?:GH-|issue[-_/]?|fix[-_/]?|close[sd]?[-_/]?|resolve[sd]?[-_/]?|pr[-_/]?|#)(\d+)\b',
               re.IGNORECASE,
           )
-          url_pattern = re.compile(rf'https?://github\.com/{re.escape(upstream)}/(?:issues|pull)/(\d+)', re.IGNORECASE)
+          url_pattern = re.compile(
+              rf'https?://github\.com/{re.escape(upstream)}/(?:issues|pull)/(\d+)',
+              re.IGNORECASE,
+          )
 
           def extract_refs(text):
               if not text:
@@ -102,7 +107,7 @@ jobs:
               for m in ref_pattern.findall(text):
                   claimed.add(int(m))
 
-          for pr in open_prs:
+          for pr in active_or_merged_prs:
               extract_refs(pr.get("title", ""))
               extract_refs(pr.get("body", ""))
               extract_refs((pr.get("head") or {}).get("ref", ""))
@@ -113,18 +118,14 @@ jobs:
                   for c in commits:
                       extract_refs(((c.get("commit") or {}).get("message")) or "")
 
-          # 3. Check branches in your fork (optional/best-effort if private or restricted)
-          fork_branches = fetch_all(f"{API}/repos/{fork}/branches", {"per_page": 100}, optional=True)
-          for b in fork_branches:
-              extract_refs(b.get("name", ""))
+          # 3. Filter for open issues with NO open PR and NO merged PR
+          unclaimed = [i for i in open_issues if i["number"] not in claimed]
 
-          # 4. Also mark issues already assigned on upstream as claimed (optional visibility)
-          assigned_issues = {i["number"] for i in open_issues if i.get("assignees")}
-          unclaimed = [i for i in open_issues if i["number"] not in claimed and i["number"] not in assigned_issues]
-
-          # 5. Write Markdown summary
+          # 4. Write Markdown summary
           lines = [
-              f"## Unclaimed Open Issues in `{upstream}` ({len(unclaimed)} of {len(open_issues)} open)",
+              f"## Open Issues Without Open or Merged PRs in `{upstream}` ({len(unclaimed)} of {len(open_issues)} open)",
+              "",
+              f"_Scanned {len(active_or_merged_prs)} open/merged PRs (ignored {len(all_prs) - len(active_or_merged_prs)} closed-unmerged PRs)._",
               "",
               "| Issue | Title | Labels | Created |",
               "| :--- | :--- | :--- | :--- |",
@@ -138,7 +139,7 @@ jobs:
               lines.append(f"| [#{num}]({url}) | {title} | {labels} | {created} |")
 
           if not unclaimed:
-              lines.append("| - | No unclaimed open issues found | - | - |")
+              lines.append("| - | No matching open issues found | - | - |")
 
           summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary_path:
