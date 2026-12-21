@@ -13,7 +13,7 @@ jobs:
       issues: write # Optional: only needed if you add an issue-creation step
 
     steps:
-      - name: Cross-reference upstream issues against open and merged PRs
+      - name: Cross-reference upstream issues against open/merged PRs and timelines
         env:
           GH_TOKEN: ${{ github.token }}
           UPSTREAM_REPO: karem505/whatRust
@@ -118,6 +118,25 @@ jobs:
                   for c in commits:
                       extract_refs(((c.get("commit") or {}).get("message")) or "")
 
+          # 2b. Check GitHub's issue timeline for cross-referenced / UI-linked open or merged PRs
+          timeline_matched = 0
+          for issue in open_issues:
+              num = issue["number"]
+              if num in claimed:
+                  continue
+              timeline_url = f"{API}/repos/{upstream}/issues/{num}/timeline"
+              events = fetch_all(timeline_url, {"per_page": 100}, optional=True)
+              for ev in events:
+                  if ev.get("event") == "cross-referenced":
+                      src_issue = (ev.get("source") or {}).get("issue") or {}
+                      if "pull_request" in src_issue:
+                          pr_state = src_issue.get("state")
+                          pr_merged = (src_issue.get("pull_request") or {}).get("merged_at") is not None
+                          if pr_state == "open" or pr_merged:
+                              claimed.add(num)
+                              timeline_matched += 1
+                              break
+
           # 3. Filter for open issues with NO open PR and NO merged PR
           unclaimed = [i for i in open_issues if i["number"] not in claimed]
 
@@ -125,7 +144,11 @@ jobs:
           lines = [
               f"## Open Issues Without Open or Merged PRs in `{upstream}` ({len(unclaimed)} of {len(open_issues)} open)",
               "",
-              f"_Scanned {len(active_or_merged_prs)} open/merged PRs (ignored {len(all_prs) - len(active_or_merged_prs)} closed-unmerged PRs)._",
+              (
+                  f"_Scanned {len(active_or_merged_prs)} open/merged PRs "
+                  f"(ignored {len(all_prs) - len(active_or_merged_prs)} closed-unmerged PRs; "
+                  f"caught {timeline_matched} extra via issue timeline)._"
+              ),
               "",
               "| Issue | Title | Labels | Created |",
               "| :--- | :--- | :--- | :--- |",
