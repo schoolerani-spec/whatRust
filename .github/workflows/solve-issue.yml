@@ -50,6 +50,8 @@ jobs:
     timeout-minutes: 355
     permissions:
       contents: write
+    outputs:
+      pushed_branches: ${{ steps.solver.outputs.pushed_branches }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -72,14 +74,35 @@ jobs:
           git update-ref refs/upstream/master FETCH_HEAD
           git reset --hard refs/upstream/master
 
-      - name: Install Linux dependencies (matches upstream check.yml)
+      - name: Auto-detect & install upstream Linux dependencies (merged with check.yml)
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev build-essential curl wget file \
-            libxdo-dev libdbus-1-dev libssl-dev libayatana-appindicator3-dev \
-            librsvg2-dev libhunspell-dev patchelf libgtk-3-dev
+
+          UPSTREAM_APTS=""
+          if [ -d ".github/workflows" ]; then
+            UPSTREAM_APTS=$(grep -rhoE 'apt(-get)? install[^|;&]+' .github/workflows/ 2>/dev/null \
+              | sed -E 's/apt(-get)? install//g; s/-[a-zA-Z0-9-]+//g; s/\\//g' \
+              | tr ' \t\r\n' '\n' \
+              | grep -E '^[a-z0-9][a-z0-9.+:-]+$' \
+              | grep -Ev '^(sudo|apt|get|install|update|upgrade|true|false)$' \
+              | sort -u | paste -sd ' ' - || true)
+          fi
+
+          BASE_APTS="build-essential curl wget file libxdo-dev libdbus-1-dev libssl-dev librsvg2-dev libhunspell-dev patchelf"
+          if [ -f "src-tauri/Cargo.toml" ] || grep -qi 'tauri' Cargo.toml 2>/dev/null; then
+            BASE_APTS="${BASE_APTS} libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libgtk-3-dev"
+          fi
+
+          ALL_APTS=$(printf '%s %s\n' "$BASE_APTS" "$UPSTREAM_APTS" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
+          echo "Installing apt packages: ${ALL_APTS}"
+          if [ -n "$ALL_APTS" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends $ALL_APTS || {
+              for pkg in $ALL_APTS; do
+                sudo apt-get install -y --no-install-recommends "$pkg" || true
+              done
+            }
+          fi
 
           if [ -f "rust-toolchain.toml" ] || [ -f "rust-toolchain" ]; then
             rustup show active-toolchain >/dev/null
@@ -133,6 +156,7 @@ jobs:
           fi
 
       - name: Solve Issues with OpenCode & Push Branches
+        id: solver
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WORKFLOW_PAT: ${{ secrets.WORKFLOW_PAT }}
@@ -250,7 +274,7 @@ jobs:
             echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (strict: only splits when checked or \`item_range\` is set)"
             echo "- **Item range filter:** \`${ITEM_RANGE:-all}\`"
             echo "- **Job timeout guard:** \`340m soft cutoff / 355m hard limit\` (progressive push per solved sub-item)"
-            echo "- **Verification gates:** \`cargo fmt --check\`, \`cargo clippy --locked -- -D warnings\`, \`cargo build --locked\`${RUN_TESTS:+ (\`+ cargo test --locked + 13 Node.js test suites\`)}"
+            echo "- **Verification gates:** \`cargo fmt --check\`, \`cargo clippy --locked -- -D warnings\`, \`cargo build --locked\`${RUN_TESTS:+ (\`+ cargo test --locked + 13 Node.js test suites + 3-OS verify-matrix\`)}"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
@@ -395,6 +419,7 @@ jobs:
 
           SUCCEEDED=""
           FAILED=""
+          PUSHED_BRANCHES=""
 
           for ISSUE_NUM in $ISSUE_LIST; do
             NOW_TS=$(date +%s)
@@ -529,7 +554,6 @@ jobs:
 
               ISSUE_SNAPSHOT=$(jq -c '{issue, state, title, body, comments, cargo_manifest, candidate_code_hits, tauri_commands}' "$ISSUE_FILE")
 
-              # STRICT MULTI-ITEM MODE: only split when explicitly requested via multi_item_issue=true or item_range
               USE_MULTI=0
               SUBITEM_COUNT=0
               if [ "${MULTI_ITEM}" = "true" ] || [ -n "${ITEM_RANGE:-}" ]; then
@@ -539,7 +563,6 @@ jobs:
               text = f.read()
 
           items = []
-          # Only match explicit ### N. headings or - [ ] / * [ ] task checklists (never plain numbered "Steps to Reproduce")
           heading_matches = list(re.finditer(r'(?m)^#{2,4}\s+(\d+)[\.\)]\s+(.+)$', text))
           if len(heading_matches) >= 2:
               for i, m in enumerate(heading_matches):
@@ -610,12 +633,15 @@ jobs:
                       printf 'CUMULATIVE DIFF ALREADY COMMITTED ON THIS BRANCH (KEEP INTACT — DO NOT REVERT):\n%s\n\n' "$(cat "$DIFF_FILE")"
                     fi
                     printf 'PARENT CONTEXT (manifest: %s):\n%s\n\n' "$CARGO_PATH" "$ISSUE_SNAPSHOT"
-                    printf '%s\n' 'STRICT EXECUTION & UPSTREAM CHECK.YML RULES:'
+                    printf '%s\n' 'STRICT EXECUTION & 3-OS CHECK.YML RULES:'
                     printf '%s\n' '1. ZERO-FLUFF START: Open the exact target file(s) immediately. Do NOT run directory listings or restate the issue.'
                     printf '%s\n' '2. SURGICAL EDIT: Apply the smallest complete fix on Turn 2. Do NOT reformat untouched lines or modify unrelated files.'
                     printf '%s\n' '3. NO NEW HEAVY CRATES: Solve using existing Cargo.toml / package.json dependencies. Never desync Cargo.lock (--locked is enforced).'
-                    printf '%s\n' '4. CROSS-PLATFORM MATRIX: Upstream builds on Ubuntu 22.04, Windows, and macOS. Preserve #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] signatures and imports.'
-                    printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all relevant Node.js tests.'
+                    printf '%s\n' '4. CROSS-PLATFORM SAFETY (Ubuntu 22.04 + Windows + macOS):'
+                    printf '%s\n' '   - Never change shared function signatures or struct fields without updating #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] call sites.'
+                    printf '%s\n' '   - Gate Linux-only imports (std::os::unix, webkit2gtk, etc.) with #[cfg(target_os = "linux")] so Windows/macOS clippy -D warnings never hits unused_imports.'
+                    printf '%s\n' '   - Keep JS/UI changes compatible with all matching .test.mjs suites.'
+                    printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all 13 Node.js tests.'
                     printf '%s\n' '6. ALREADY SOLVED: Only if this exact sub-item is 100% already implemented on master or in the cumulative diff above, output ALREADY_FIXED: <file>:<line> and exit.'
                     printf '%s\n' '7. FINAL OUTPUT: After verifying, end your response with:'
                     printf '%s\n' 'PR_SUMMARY:'
@@ -811,6 +837,7 @@ jobs:
 
                 echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | **FINAL PR:** ${ISSUE_TITLE} | ${STATUS_LABEL} | \`${LAST_USED_MODEL}\` | ${FILE_COUNT} file(s) | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$GITHUB_STEP_SUMMARY"
                 SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}(${BRANCH})"
+                PUSHED_BRANCHES="${PUSHED_BRANCHES} ${BRANCH}"
                 continue
               fi
 
@@ -819,12 +846,15 @@ jobs:
                   printf 'ROLE: Senior Rust/Tauri engineer refining an existing patch on branch %s for #%s in %s.\n\n' "$BRANCH" "$ISSUE_NUM" "$UPSTREAM"
                   printf 'EXISTING DIFF (KEEP VALID WORK — DO NOT DISCARD):\n%s\n\n' "$(cat "$DIFF_FILE")"
                   printf 'ISSUE CONTEXT (manifest: %s):\n%s\n\n' "$CARGO_PATH" "$ISSUE_SNAPSHOT"
-                  printf '%s\n' 'STRICT EXECUTION & UPSTREAM CHECK.YML RULES:'
+                  printf '%s\n' 'STRICT EXECUTION & 3-OS CHECK.YML RULES:'
                   printf '%s\n' '1. ZERO-FLUFF START: Open the modified files from the diff immediately. Do NOT run repo-wide listings.'
                   printf '%s\n' '2. SURGICAL EDIT: Apply clean, targeted improvements using your file-editing tool on Turn 2. Do NOT reformat untouched lines.'
                   printf '%s\n' '3. NO NEW HEAVY CRATES: Stick to existing Cargo.toml / package.json dependencies. Never desync Cargo.lock.'
-                  printf '%s\n' '4. CROSS-PLATFORM MATRIX: Upstream builds on Ubuntu 22.04, Windows, and macOS. Preserve #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] signatures.'
-                  printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all relevant Node.js tests.'
+                  printf '%s\n' '4. CROSS-PLATFORM SAFETY (Ubuntu 22.04 + Windows + macOS):'
+                  printf '%s\n' '   - Never change shared function signatures or struct fields without updating #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] call sites.'
+                  printf '%s\n' '   - Gate Linux-only imports (std::os::unix, webkit2gtk, etc.) with #[cfg(target_os = "linux")] so Windows/macOS clippy -D warnings never hits unused_imports.'
+                  printf '%s\n' '   - Keep JS/UI changes compatible with all matching .test.mjs suites.'
+                  printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all 13 Node.js tests.'
                   printf '%s\n' '6. FINAL OUTPUT: After verifying, end your response with:'
                   printf '%s\n' 'PR_SUMMARY:'
                   printf '%s\n' '- <1 to 3 concise bullets describing only HOW you fixed/approached the issue — no issue restatement, no file counts>'
@@ -833,12 +863,15 @@ jobs:
                 {
                   printf 'ROLE: Senior Rust/Tauri engineer making a minimal, CI-passing fix for upstream issue #%s in %s.\n\n' "$ISSUE_NUM" "$UPSTREAM"
                   printf 'ISSUE CONTEXT (manifest: %s, full repo_files at %s):\n%s\n\n' "$CARGO_PATH" "$ISSUE_FILE" "$ISSUE_SNAPSHOT"
-                  printf '%s\n' 'STRICT EXECUTION & UPSTREAM CHECK.YML RULES:'
+                  printf '%s\n' 'STRICT EXECUTION & 3-OS CHECK.YML RULES:'
                   printf '%s\n' '1. ZERO-FLUFF START: Open the exact file(s) from candidate_code_hits / tauri_commands immediately. Do NOT run directory listings.'
                   printf '%s\n' '2. SURGICAL EDIT: Apply the smallest complete patch on Turn 2. Never reformat untouched lines or modify unrelated files.'
                   printf '%s\n' '3. NO NEW HEAVY CRATES: Solve using existing Cargo.toml / package.json dependencies. Never desync Cargo.lock.'
-                  printf '%s\n' '4. CROSS-PLATFORM MATRIX: Upstream builds on Ubuntu 22.04, Windows, and macOS. Preserve #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] signatures.'
-                  printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all relevant Node.js tests.'
+                  printf '%s\n' '4. CROSS-PLATFORM SAFETY (Ubuntu 22.04 + Windows + macOS):'
+                  printf '%s\n' '   - Never change shared function signatures or struct fields without updating #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] call sites.'
+                  printf '%s\n' '   - Gate Linux-only imports (std::os::unix, webkit2gtk, etc.) with #[cfg(target_os = "linux")] so Windows/macOS clippy -D warnings never hits unused_imports.'
+                  printf '%s\n' '   - Keep JS/UI changes compatible with all matching .test.mjs suites.'
+                  printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all 13 Node.js tests.'
                   printf '%s\n' '6. ALREADY SOLVED: Only if the issue is 100% already resolved on master, output ALREADY_FIXED: <file>:<line> and exit.'
                   printf '%s\n' '7. FINAL OUTPUT: After verifying, end your response with:'
                   printf '%s\n' 'PR_SUMMARY:'
@@ -1023,9 +1056,85 @@ jobs:
 
               echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | ${STATUS_LABEL} | \`${USED_MODEL}\` | ${FILE_COUNT} file(s) | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$GITHUB_STEP_SUMMARY"
               SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}(${BRANCH})"
+              PUSHED_BRANCHES="${PUSHED_BRANCHES} ${BRANCH}"
             done
           done
 
+          PUSHED_JSON=$(printf '%s\n' $PUSHED_BRANCHES | awk 'NF && !seen[$0]++' | jq -R . | jq -s -c . || echo "[]")
+          echo "pushed_branches=${PUSHED_JSON}" >> "$GITHUB_OUTPUT"
           echo "Succeeded:${SUCCEEDED:- none}"
           echo "Failed:${FAILED:- none}"
           [ -n "$SUCCEEDED" ] || exit 1
+
+  verify-matrix:
+    name: verify check.yml (${{ matrix.platform }})
+    needs: solve
+    if: needs.solve.outputs.pushed_branches != '[]' && needs.solve.outputs.pushed_branches != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-22.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux deps
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libdbus-1-dev libssl-dev libayatana-appindicator3-dev \
+            librsvg2-dev libhunspell-dev patchelf libgtk-3-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Verify pushed branches against upstream check.yml
+        shell: bash
+        env:
+          BRANCHES_JSON: ${{ needs.solve.outputs.pushed_branches }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          BRANCHES=$(echo "$BRANCHES_JSON" | jq -r '.[]')
+          for BR in $BRANCHES; do
+            echo "::group::Checking ${BR} on ${PLATFORM}"
+            git fetch origin "$BR"
+            git checkout -B "$BR" "origin/${BR}"
+
+            if [ "$PLATFORM" = "ubuntu-22.04" ]; then
+              (cd src-tauri && cargo fmt --check)
+            fi
+
+            (cd src-tauri && cargo clippy --locked -- -D warnings)
+            (cd src-tauri && cargo build --locked)
+            (cd src-tauri && cargo test --locked)
+
+            node src-tauri/resources/bridge.test.mjs
+            node settings-ui/comboToAccelerator.test.mjs
+            node settings-ui/dialog.test.mjs
+            node settings-ui/i18n.test.mjs
+            node settings-ui/panel.test.mjs
+            node src-tauri/resources/notifications.test.mjs
+            node --test src-tauri/resources/privacy.test.mjs
+            node --test src-tauri/resources/upsell.test.mjs
+            node src-tauri/resources/media.test.mjs
+            node --test src-tauri/resources/media-audio.test.mjs
+            node settings-ui/notes.test.mjs
+            node --test tests/suppress-web-notification-sounds.test.js
+            node settings-ui/profiles.test.mjs
+
+            echo "::endgroup::"
+          done
