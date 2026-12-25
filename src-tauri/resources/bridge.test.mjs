@@ -52,6 +52,7 @@ class FakeDataTransfer {
 class FakeMediaElement {
   constructor() {
     this.muted = false;
+    this.volume = 1;
     this.loop = false;
     this.isConnected = false;
     this.plays = 0;
@@ -191,6 +192,15 @@ function makeHarness(options = {}) {
     querySelectorAll(sel) {
       if (sel === 'input[type="file"]') return menu.mounted ? [mediaInput, docInput] : [];
       if (!options.lazyInputs) return [];
+      // `svgIcons` mimics a non-English WhatsApp Web (issue #159): icons are inline
+      // <svg><title>ic-...</title></svg>, no data-icon, and the aria-labels are localised.
+      if (options.svgIcons) {
+        if (sel !== "svg > title") return [];
+        const title = (text, host) => ({ textContent: text, parentNode: { closest: () => host } });
+        const out = [title("ic-attach-file", plusButton)];
+        if (menu.open) out.push(title("ic-filter-filled", mediaItem), title("ic-description-filled", docItem));
+        return out;
+      }
       if (sel === '[aria-label*="hoto"]') return menu.open ? [profilePhoto, mediaItem] : [profilePhoto];
       if (sel === '[data-icon="document"]' && menu.open) return [docItem];
       return [];
@@ -199,7 +209,7 @@ function makeHarness(options = {}) {
       if (sel === "title") return options.titleEl || null;
       if (sel === "#pane-side") return options.paneEl || null;
       if (options.lazyInputs) {
-        if (sel === '[data-icon="plus"]') return plusButton;
+        if (sel === '[data-icon="plus"]' && !options.svgIcons) return plusButton;
         const first = this.querySelectorAll(sel)[0];
         if (first) return first;
       }
@@ -217,6 +227,8 @@ function makeHarness(options = {}) {
     __WHATRUST_WINDOWS__: !!options.windows,
     __whatrustPreferNative: !!options.preferNative,
     __whatrustSound: options.sound !== false,
+    __whatrustSoundVolume: options.soundVolume,
+    __whatrustCallVolume: options.callVolume,
     Audio: FakeAudio,
     HTMLMediaElement: FakeMediaElement,
     addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
@@ -728,6 +740,75 @@ async function testNotificationSoundToggleIsLive() {
   assert(next.muted === false, "later tones follow the new value");
 }
 
+async function testNotificationVolumeScalesAlertTonesOnly() {
+  console.log("the notification volume scales WhatsApp's alert tones but not calls or voice notes");
+  const { window: w } = makeHarness({ soundVolume: 0.5 });
+
+  const tone = new w.Audio("https://static.whatsapp.net/rsrc.php/v4/tone.mp3");
+  await tone.play();
+  await tone.play();
+  assert(tone.volume === 0.5, "the tone plays at the chosen volume, not lower on each play");
+  assert(tone.muted === false, "a lower volume does not mute");
+
+  tone.volume = 0.5; // what the page already sees: not a new volume of its own
+  await tone.play();
+  assert(tone.volume === 0.5, "an unchanged volume is not scaled twice");
+  tone.volume = 0.8;
+  await tone.play();
+  assert(tone.volume === 0.4, "a volume the page sets is scaled too");
+
+  const ring = new w.Audio("https://static.whatsapp.net/rsrc.php/v4/ring.mp3");
+  ring.loop = true;
+  await ring.play();
+  assert(ring.volume === 1, "a looped ringtone keeps its volume");
+
+  const voice = new w.Audio("blob:https://web.whatsapp.com/1234");
+  await voice.play();
+  assert(voice.volume === 1, "a voice note keeps its volume");
+
+  tone.src = "blob:https://web.whatsapp.com/5678";
+  await tone.play();
+  assert(tone.volume === 0.8, "an element reused for a voice note gets its own volume back");
+}
+
+async function testNotificationVolumeIsLive() {
+  console.log("the notification volume applies to elements already created");
+  const { window: w } = makeHarness();
+  const tone = new w.Audio("https://static.whatsapp.net/rsrc.php/v4/tone.mp3");
+  await tone.play();
+  assert(tone.volume === 1, "full volume by default");
+  w.__whatrustSetNotificationSound(true, 0.25);
+  assert(tone.volume === 0.25, "lowering it reaches the existing element");
+  w.__whatrustSetNotificationSound(false, 0.25);
+  assert(tone.muted === true, "the sound switch still mutes");
+  w.__whatrustSetNotificationSound(true, 1);
+  assert(tone.volume === 1 && tone.muted === false, "full volume restores the element");
+}
+
+async function testCallVolumeScalesTheRingtoneOnly() {
+  console.log("the call volume scales the ringtone, apart from the message tones");
+  const { window: w } = makeHarness({ sound: false, soundVolume: 0.5, callVolume: 0.25 });
+  const ring = new w.Audio("https://static.whatsapp.net/rsrc.php/v4/ring.mp3");
+  ring.loop = true;
+  await ring.play();
+  assert(ring.volume === 0.25, "the ringtone plays at the call volume");
+  assert(ring.muted === false, "the notification sound switch does not mute it");
+
+  const tone = new w.Audio("https://static.whatsapp.net/rsrc.php/v4/tone.mp3");
+  await tone.play();
+  assert(tone.volume === 0.5, "a message tone keeps the notification volume");
+
+  const voice = new w.Audio("blob:https://web.whatsapp.com/1234");
+  voice.loop = true;
+  await voice.play();
+  assert(voice.volume === 1, "other looped audio is untouched");
+
+  w.__whatrustSetNotificationSound(false, 0.5, 0);
+  assert(ring.volume === 0, "a change reaches a phone already ringing");
+  w.__whatrustSetNotificationSound(false, 0.5, 1);
+  assert(ring.volume === 1 && tone.volume === 0.5, "full volume restores the ringtone alone");
+}
+
 async function testNotificationPathIsLoggedOnceWithoutContent() {
   console.log("the notification path is logged once per path, never the content");
   const registered = [];
@@ -1056,7 +1137,34 @@ async function testElementsOnThePageBeforeTheMenuAreNeverClicked() {
   assert(h.mediaInput.batches.length === 1, "the photo still attaches once the menu renders");
 }
 
+async function testAttachMenuFoundByIconTitleInANonEnglishUi() {
+  console.log("attach menu is found by its svg <title> when the UI is not English (#159)");
+  for (const [kind, name, type, input, item] of [
+    ["media", "photo.png", "image/png", "mediaInput", "media item"],
+    ["document", "report.pdf", "application/pdf", "docInput", "document item"],
+  ]) {
+    const h = makeHarness({ lazyInputs: true, svgIcons: true, menuDelayMs: 30 });
+    feedFile(h.window, 60, 0, name, type, "data");
+    h.window.__whatrustDropFeed({ op: "commit", drop: 60, files: 1 });
+    const t0 = Date.now();
+    while (!h[input].batches.length && Date.now() - t0 < 2500) await sleep(10);
+    assert(h[input].batches.length === 1, kind + ": the file reaches the " + kind + " input");
+    assert(h.menu.clicks.join(",") === "plus," + item, kind + ": opens the menu, then clicks only its entry");
+  }
+}
+
+async function testBlankWindowProbeLogsStructuralFactsOnly() {
+  console.log("blank-window probe logs structure, never text (#87)");
+  const h = makeHarness();
+  assert(typeof h.window.__whatrustProbe === "function", "probe is exposed");
+  h.window.__whatrustProbe("20s");
+  const line = h.invocations.filter((x) => x.cmd === "dlog").map((x) => x.args.msg).find((m) => m.startsWith("probe 20s:"));
+  assert(line && /ready=complete/.test(line) && /pane=0/.test(line) && /inner=/.test(line), "probe line has the facts: " + line);
+}
+
 const tests = [
+  testBlankWindowProbeLogsStructuralFactsOnly,
+  testAttachMenuFoundByIconTitleInANonEnglishUi,
   testMenuEntryIsClickedAsSoonAsTheMenuRenders,
   testElementsOnThePageBeforeTheMenuAreNeverClicked,
   testEmptyPasteAttachesTheClipboardImage,
@@ -1084,6 +1192,9 @@ const tests = [
   testNotificationPictureIsForwardedAsPng,
   testNotificationSoundMutesAlertTones,
   testNotificationSoundToggleIsLive,
+  testNotificationVolumeScalesAlertTonesOnly,
+  testNotificationVolumeIsLive,
+  testCallVolumeScalesTheRingtoneOnly,
   testPermissionsApiAgreesNotificationsAreGranted,
   testRefusedCommandsWarnOnceAndNeverThrow,
   testMixedDropLosesNothing,

@@ -16,6 +16,7 @@ mod downloads;
 mod gpu;
 mod i18n;
 mod integration;
+mod issues;
 mod jsonfile;
 #[cfg(target_os = "macos")]
 mod keys;
@@ -271,6 +272,9 @@ pub fn run() {
             commands::install_update,
             commands::restart_to_update,
             commands::open_release_page,
+            commands::get_issues,
+            commands::open_issue,
+            commands::open_new_issue,
             commands::unlock_password,
             commands::unlock_biometric,
             commands::reset_app_lock,
@@ -291,6 +295,10 @@ pub fn run() {
             // way to see notification failures on a Windows GUI build with no
             // console. See dlog.rs.
             dlog::init();
+            #[cfg(target_os = "linux")]
+            dlog::log(&gpu::describe(&gpu::drm_cards(std::path::Path::new(
+                "/sys/class/drm",
+            ))));
             #[cfg(target_os = "macos")]
             dlog::log(if scrollers_forced {
                 "scrollers: forced overlay (AppleShowScrollBars=WhenScrolling in app domain)"
@@ -468,6 +476,14 @@ pub fn run() {
         .build(context)
         .expect("error while building whatRust")
         .run(|_app_handle, _event| {
+            // Release global hotkeys before exit/restart so a relaunched instance
+            // never hits "HotKey already registered" on Windows.
+            #[cfg(desktop)]
+            if let tauri::RunEvent::Exit = &_event {
+                use tauri_plugin_global_shortcut::GlobalShortcutExt;
+                let _ = _app_handle.global_shortcut().unregister_all();
+            }
+
             // Give restyled panels their real geometry back before the exit
             // saves window state. The tray Quit path does the same.
             #[cfg(target_os = "macos")]
