@@ -30,7 +30,7 @@ on:
         required: false
         default: ""
       run_tests:
-        description: "Verify fixes with cargo test (in addition to cargo check)"
+        description: "Verify fixes with cargo test --locked and Node.js test suites"
         type: boolean
         required: false
         default: true
@@ -46,7 +46,7 @@ on:
 
 jobs:
   solve:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
     timeout-minutes: 355
     permissions:
       contents: write
@@ -55,6 +55,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Setup Node.js 20 (matches upstream check.yml)
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
 
       - name: Fetch upstream karem505/whatRust (master)
         run: |
@@ -67,38 +72,19 @@ jobs:
           git update-ref refs/upstream/master FETCH_HEAD
           git reset --hard refs/upstream/master
 
-      - name: Auto-detect & install upstream system, Rust, and frontend dependencies
+      - name: Install Linux dependencies (matches upstream check.yml)
         run: |
           set -euo pipefail
-
-          UPSTREAM_APTS=""
-          if [ -d ".github/workflows" ]; then
-            UPSTREAM_APTS=$(grep -rhoE 'apt-get install[^|;&]+' .github/workflows/ 2>/dev/null \
-              | sed -E 's/apt-get install//g; s/-[a-zA-Z0-9-]+//g' \
-              | tr ' \t\r\n' '\n' \
-              | grep -E '^[a-z0-9][a-z0-9.+:-]+$' \
-              | grep -Ev '^(sudo|apt|get|install|update|upgrade|true|false)$' \
-              | sort -u | paste -sd ' ' - || true)
-          fi
-
-          BASE_APTS="build-essential curl wget file libxdo-dev libssl-dev librsvg2-dev"
-          if [ -f "src-tauri/Cargo.toml" ] || grep -qi 'tauri' Cargo.toml 2>/dev/null; then
-            BASE_APTS="${BASE_APTS} libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libgtk-3-dev"
-          fi
-
-          ALL_APTS=$(printf '%s %s\n' "$BASE_APTS" "$UPSTREAM_APTS" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
-          if [ -n "$ALL_APTS" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends $ALL_APTS || {
-              for pkg in $ALL_APTS; do
-                sudo apt-get install -y --no-install-recommends "$pkg" || true
-              done
-            }
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libdbus-1-dev libssl-dev libayatana-appindicator3-dev \
+            librsvg2-dev libhunspell-dev patchelf libgtk-3-dev
 
           if [ -f "rust-toolchain.toml" ] || [ -f "rust-toolchain" ]; then
             rustup show active-toolchain >/dev/null
           fi
+          rustup component add rustfmt clippy >/dev/null 2>&1 || true
 
           if [ -f "package.json" ]; then
             if [ -f "bun.lockb" ] || [ -f "bun.lock" ]; then
@@ -134,19 +120,16 @@ jobs:
       - name: Cache Rust dependencies and target build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: |
-            .
-            src-tauri
+          workspaces: "./src-tauri -> target"
           save-if: "true"
 
       - name: Pre-fetch Cargo crates
         run: |
           set -euo pipefail
-          if [ -f "Cargo.toml" ]; then
-            cargo fetch
-          fi
           if [ -f "src-tauri/Cargo.toml" ]; then
             cargo fetch --manifest-path src-tauri/Cargo.toml
+          elif [ -f "Cargo.toml" ]; then
+            cargo fetch
           fi
 
       - name: Solve Issues with OpenCode & Push Branches
@@ -197,12 +180,14 @@ jobs:
             fi
           fi
 
-          if [ -f "Cargo.toml" ]; then
-            CARGO_PATH="Cargo.toml"
-          elif [ -f "src-tauri/Cargo.toml" ]; then
+          if [ -f "src-tauri/Cargo.toml" ]; then
             CARGO_PATH="src-tauri/Cargo.toml"
+            CARGO_DIR="src-tauri"
+          elif [ -f "Cargo.toml" ]; then
+            CARGO_PATH="Cargo.toml"
+            CARGO_DIR="."
           else
-            echo "::error::Could not locate Cargo.toml or src-tauri/Cargo.toml."
+            echo "::error::Could not locate src-tauri/Cargo.toml or Cargo.toml."
             exit 1
           fi
 
@@ -248,6 +233,7 @@ jobs:
 
           echo "=== OpenCode Environment ==="
           opencode --version 2>/dev/null || echo "opencode --version unavailable"
+          node --version 2>/dev/null || echo "node --version unavailable"
           echo "Selected free models: ${FREE_MODELS}"
           echo "Model timeout: ${TIMEOUT_MINS}m per attempt"
           echo "============================"
@@ -263,7 +249,7 @@ jobs:
             echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (auto-detects \`### N.\` headings & \`- [ ]\` checklists)"
             echo "- **Item range filter:** \`${ITEM_RANGE:-all}\`"
             echo "- **Job timeout guard:** \`340m soft cutoff / 355m hard limit\` (progressive push per solved sub-item)"
-            echo "- **Test verification:** \`${RUN_TESTS}\`"
+            echo "- **Verification gates:** \`cargo fmt --check\`, \`cargo clippy --locked -- -D warnings\`, \`cargo build --locked\`${RUN_TESTS:+ (\`+ cargo test --locked + 13 Node.js test suites\`)}"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
@@ -278,7 +264,6 @@ jobs:
                   raw = f.read()
           except Exception:
               sys.exit(0)
-          # Strip ANSI escape codes
           clean = re.sub(r'\x1b\[[0-9;]*m', '', raw)
           matches = list(re.finditer(r'PR_SUMMARY:\s*\n((?:[ \t]*[-*]\s+.+\n?)+)', clean))
           if matches:
@@ -293,7 +278,6 @@ jobs:
               if lines:
                   print("\n".join(lines[:4]))
                   sys.exit(0)
-          # Inline fallback: PR_SUMMARY: single sentence
           inline = list(re.finditer(r'PR_SUMMARY:\s*(.+)', clean))
           if inline:
               t = inline[-1].group(1).strip()
@@ -327,6 +311,64 @@ jobs:
             else
               echo "NO_EDITS (${model} exited ${exit_code}, ${bytes} bytes)"
             fi
+          }
+
+          verify_all_gates() {
+            local out=""
+            GATE_ERROR=""
+
+            # Auto-format Rust edits so trivial whitespace never fails CI
+            (cd "$CARGO_DIR" && cargo fmt >/dev/null 2>&1) || true
+
+            if ! out=$(cd "$CARGO_DIR" && cargo fmt --check 2>&1); then
+              GATE_ERROR="cargo fmt --check failed: $(printf '%s' "$out" | head -n 6 | tr '\r\n|' '   ' | cut -c1-280)"
+              return 1
+            fi
+
+            if ! out=$(cd "$CARGO_DIR" && cargo clippy --locked -- -D warnings 2>&1); then
+              GATE_ERROR="cargo clippy --locked -- -D warnings failed: $(printf '%s' "$out" | grep -E '^error(\[E[0-9]+\])?:|-->|help:' | head -n 8 | tr '\r\n|' '   ' | cut -c1-360)"
+              return 1
+            fi
+
+            if ! out=$(cd "$CARGO_DIR" && cargo build --locked 2>&1); then
+              GATE_ERROR="cargo build --locked failed: $(printf '%s' "$out" | grep -E '^error(\[E[0-9]+\])?:|-->' | head -n 6 | tr '\r\n|' '   ' | cut -c1-320)"
+              return 1
+            fi
+
+            if [ "${RUN_TESTS}" = "true" ]; then
+              if ! out=$(cd "$CARGO_DIR" && cargo test --locked 2>&1); then
+                GATE_ERROR="cargo test --locked failed: $(printf '%s' "$out" | grep -E 'FAILED|error(\[E[0-9]+\])?:|panicked' | head -n 6 | tr '\r\n|' '   ' | cut -c1-320)"
+                return 1
+              fi
+
+              local node_tests=(
+                "node src-tauri/resources/bridge.test.mjs"
+                "node settings-ui/comboToAccelerator.test.mjs"
+                "node settings-ui/dialog.test.mjs"
+                "node settings-ui/i18n.test.mjs"
+                "node settings-ui/panel.test.mjs"
+                "node src-tauri/resources/notifications.test.mjs"
+                "node --test src-tauri/resources/privacy.test.mjs"
+                "node --test src-tauri/resources/upsell.test.mjs"
+                "node src-tauri/resources/media.test.mjs"
+                "node --test src-tauri/resources/media-audio.test.mjs"
+                "node settings-ui/notes.test.mjs"
+                "node --test tests/suppress-web-notification-sounds.test.js"
+                "node settings-ui/profiles.test.mjs"
+              )
+
+              for cmd in "${node_tests[@]}"; do
+                local test_file="${cmd##* }"
+                if [ -f "$test_file" ]; then
+                  if ! out=$($cmd 2>&1); then
+                    GATE_ERROR="${cmd} failed: $(printf '%s' "$out" | grep -E 'Error|AssertionError|not ok|fail' | head -n 4 | tr '\r\n|' '   ' | cut -c1-300)"
+                    return 1
+                  fi
+                fi
+              done
+            fi
+
+            return 0
           }
 
           push_branch_safe() {
@@ -451,7 +493,7 @@ jobs:
               ISSUE_TITLE=$(jq -r '.title // "Untitled"' "$ISSUE_FILE" | tr '|\r\n`' '-   "' | tr -s ' ' | cut -c1-100)
               ISSUE_STATE=$(jq -r '.state // "UNKNOWN"' "$ISSUE_FILE")
               jq -r '.body // ""' "$ISSUE_FILE" > "$BODY_FILE"
-              REPO_FILES=$(git ls-files | head -n 200 | paste -sd ', ' -)
+              REPO_FILES=$(git ls-files | head -n 220 | paste -sd ', ' -)
               CARGO_CONTENT=$(head -c 4000 "$CARGO_PATH" 2>/dev/null || true)
               grep -rn -A 2 '#\[tauri::command\]' src-tauri/src/ 2>/dev/null | head -n 120 > "$CMDS_FILE" || true
 
@@ -463,7 +505,7 @@ jobs:
 
               CANDIDATE_HITS=""
               if [ -n "$KEYWORDS" ]; then
-                CANDIDATE_HITS=$(git grep -inE "$KEYWORDS" -- 'src/*' 'src-tauri/src/*' 2>/dev/null | head -n 45 || true)
+                CANDIDATE_HITS=$(git grep -inE "$KEYWORDS" -- 'src/*' 'src-tauri/src/*' 'src-tauri/resources/*' 'settings-ui/*' 2>/dev/null | head -n 60 || true)
               fi
 
               jq --arg files "$REPO_FILES" \
@@ -555,19 +597,19 @@ jobs:
                   git diff refs/upstream/master...HEAD 2>/dev/null | head -c 10000 > "$DIFF_FILE" || true
 
                   {
-                    printf 'ROLE: Senior Rust/Tauri engineer making a minimal, production-ready patch in %s.\n' "$UPSTREAM"
+                    printf 'ROLE: Senior Rust/Tauri engineer making a minimal, CI-passing patch in %s.\n' "$UPSTREAM"
                     printf 'TASK: Implement ONLY sub-item #%s (%s) from tracking issue #%s (%s of %s).\n\n' "$SUB_NUM" "$SUB_TITLE" "$ISSUE_NUM" "$IDX" "$SUBITEM_COUNT"
                     printf 'SUB-ITEM SPECIFICATION:\n%s\n\n' "$SUB_DETAIL"
                     if [ -s "$DIFF_FILE" ]; then
                       printf 'CUMULATIVE DIFF ALREADY COMMITTED ON THIS BRANCH (KEEP INTACT — DO NOT REVERT):\n%s\n\n' "$(cat "$DIFF_FILE")"
                     fi
                     printf 'PARENT CONTEXT (manifest: %s):\n%s\n\n' "$CARGO_PATH" "$ISSUE_SNAPSHOT"
-                    printf '%s\n' 'STRICT EXECUTION RULES:'
-                    printf '%s\n' '1. ZERO-FLUFF START: Do NOT run directory listings, explain plans, or restate the issue. Open the exact target file(s) immediately.'
-                    printf '%s\n' '2. SURGICAL EDIT: Apply the smallest complete fix using your file-editing tool on Turn 2. Do NOT reformat untouched lines or modify unrelated files.'
-                    printf '%s\n' '3. NO NEW HEAVY CRATES: Solve using existing dependencies in Cargo.toml / package.json whenever possible. Do NOT touch Cargo.lock or package lockfiles unless a manifest genuinely requires a new entry.'
-                    printf '4. CROSS-PLATFORM CI: Runner is Linux (ubuntu-latest). For #[cfg(target_os = "macos")] or #[cfg(target_os = "windows")] code, edit those blocks cleanly without trying to run platform-only binaries.\n'
-                    printf '5. TARGETED VERIFY: Run cargo check --manifest-path %s --lib --bins --tests once after editing and fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
+                    printf '%s\n' 'STRICT EXECUTION & UPSTREAM CHECK.YML RULES:'
+                    printf '%s\n' '1. ZERO-FLUFF START: Open the exact target file(s) immediately. Do NOT run directory listings or restate the issue.'
+                    printf '%s\n' '2. SURGICAL EDIT: Apply the smallest complete fix on Turn 2. Do NOT reformat untouched lines or modify unrelated files.'
+                    printf '%s\n' '3. NO NEW HEAVY CRATES: Solve using existing Cargo.toml / package.json dependencies. Never desync Cargo.lock (--locked is enforced).'
+                    printf '%s\n' '4. CROSS-PLATFORM MATRIX: Upstream builds on Ubuntu 22.04, Windows, and macOS. Preserve #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] signatures and imports.'
+                    printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all relevant Node.js tests (bridge, comboToAccelerator, dialog, i18n, panel, notifications, privacy, upsell, media, media-audio, notes, suppress-web-notification-sounds, profiles).'
                     printf '%s\n' '6. ALREADY SOLVED: Only if this exact sub-item is 100% already implemented on master or in the cumulative diff above, output ALREADY_FIXED: <file>:<line> and exit.'
                     printf '%s\n' '7. FINAL OUTPUT: After verifying, end your response with:'
                     printf '%s\n' 'PR_SUMMARY:'
@@ -597,7 +639,7 @@ jobs:
                     echo "::group::#${ISSUE_NUM} item #${SUB_NUM} — ${model} (timeout ${TIMEOUT_MINS}m)"
                     CURRENT_PROMPT="$SUB_PROMPT"
                     if [ -n "$PREV_FAILURE" ]; then
-                      CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS ATTEMPT FAILED:\n%s\nFix the exact error above and apply a clean compiling patch now.\n' "$SUB_PROMPT" "$PREV_FAILURE")
+                      CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS ATTEMPT FAILED:\n%s\nFix the exact error above and apply a clean CI-passing patch now.\n' "$SUB_PROMPT" "$PREV_FAILURE")
                     fi
 
                     timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
@@ -621,7 +663,7 @@ jobs:
                     fi
 
                     if [ -z "$REAL_CHANGES" ] && printf '%s' "$DIAG" | grep -qE '^(NO_EDITS)'; then
-                      NUDGE_PROMPT=$(printf '%s\n\nCRITICAL: Your working tree has 0 edits. Skip all prose and immediately call your file-editing tool to implement this sub-item now, then verify with cargo check.' "$CURRENT_PROMPT")
+                      NUDGE_PROMPT=$(printf '%s\n\nCRITICAL: Your working tree has 0 edits. Skip all prose and immediately call your file-editing tool to implement this sub-item now.' "$CURRENT_PROMPT")
                       : > "$LOG_FILE"
                       timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$NUDGE_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
                       tail -c 65536 "$LOG_FILE" || true
@@ -636,34 +678,35 @@ jobs:
                     fi
 
                     if [ -n "$REAL_CHANGES" ]; then
-                      if printf '%s\n' "$REAL_CHANGES" | grep -qE ' (src/|index\.html|package\.json)' && [ -f "package.json" ] && jq -e '.scripts.build' package.json >/dev/null 2>&1; then
-                        if [ -f "bun.lockb" ] || [ -f "bun.lock" ]; then
-                          bun run build >/dev/null 2>&1 || true
-                        elif [ -f "pnpm-lock.yaml" ]; then
-                          pnpm build >/dev/null 2>&1 || true
-                        elif [ -f "yarn.lock" ]; then
-                          yarn build >/dev/null 2>&1 || true
-                        else
-                          npm run build >/dev/null 2>&1 || true
-                        fi
+                      if verify_all_gates; then
+                        ITEM_OK=1
+                        ITEM_MODEL="$model"
+                        LAST_USED_MODEL="$model"
+                        ITEM_SUMMARY=$(extract_pr_summary "$LOG_FILE" || true)
+                        break
                       fi
 
-                      if CHECK_OUT=$(cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests 2>&1); then
-                        if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
-                          ITEM_OK=1
-                          ITEM_MODEL="$model"
-                          LAST_USED_MODEL="$model"
-                          ITEM_SUMMARY=$(extract_pr_summary "$LOG_FILE" || true)
-                          break
-                        else
-                          TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error(\[E[0-9]+\])?:' | head -n 4 | tr '\r\n|' '   ' | cut -c1-220)
-                          PREV_FAILURE="${SHORT_MODEL} failed cargo test: ${TEST_SNIPPET}"
-                          ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: cargo test failed; "
-                        fi
+                      # Same-model 1-turn self-repair pass before discarding working tree
+                      echo "::warning::${SHORT_MODEL} hit gate error (${GATE_ERROR}) — attempting in-place self-repair."
+                      REPAIR_PROMPT=$(printf '%s\n\nYour current edits are still in the working tree, but upstream check.yml gate failed:\n%s\nFix ONLY this failure in place, keep your valid changes, and end with PR_SUMMARY: bullets.' "$CURRENT_PROMPT" "$GATE_ERROR")
+                      : > "$LOG_FILE"
+                      timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$REPAIR_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
+                      tail -c 65536 "$LOG_FILE" || true
+
+                      if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
+                        git checkout "$CHECKPOINT_REF" -- .github/workflows 2>/dev/null || true
+                        git clean -fd .github/workflows 2>/dev/null || true
+                      fi
+
+                      if verify_all_gates; then
+                        ITEM_OK=1
+                        ITEM_MODEL="$model"
+                        LAST_USED_MODEL="$model"
+                        ITEM_SUMMARY=$(extract_pr_summary "$LOG_FILE" || true)
+                        break
                       else
-                        CHECK_ERR=$(printf '%s' "$CHECK_OUT" | grep -E '^error(\[E[0-9]+\])?:|-->' | head -n 6 | tr '\r\n|' '   ' | cut -c1-280)
-                        PREV_FAILURE="${SHORT_MODEL} failed cargo check: ${CHECK_ERR}"
-                        ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: cargo check failed; "
+                        PREV_FAILURE="${SHORT_MODEL} failed check.yml gate: ${GATE_ERROR}"
+                        ITEM_NOTES="${ITEM_NOTES}${SHORT_MODEL}: ${GATE_ERROR}; "
                       fi
                     else
                       PREV_FAILURE="${DIAG}"
@@ -771,26 +814,26 @@ jobs:
                   printf 'ROLE: Senior Rust/Tauri engineer refining an existing patch on branch %s for #%s in %s.\n\n' "$BRANCH" "$ISSUE_NUM" "$UPSTREAM"
                   printf 'EXISTING DIFF (KEEP VALID WORK — DO NOT DISCARD):\n%s\n\n' "$(cat "$DIFF_FILE")"
                   printf 'ISSUE CONTEXT (manifest: %s):\n%s\n\n' "$CARGO_PATH" "$ISSUE_SNAPSHOT"
-                  printf '%s\n' 'STRICT EXECUTION RULES:'
+                  printf '%s\n' 'STRICT EXECUTION & UPSTREAM CHECK.YML RULES:'
                   printf '%s\n' '1. ZERO-FLUFF START: Open the modified files from the diff immediately. Do NOT run repo-wide listings.'
                   printf '%s\n' '2. SURGICAL EDIT: Apply clean, targeted improvements using your file-editing tool on Turn 2. Do NOT reformat untouched lines.'
-                  printf '%s\n' '3. NO NEW HEAVY CRATES: Stick to existing Cargo.toml / package.json dependencies.'
-                  printf '%s\n' '4. CROSS-PLATFORM CI: Runner is Linux (ubuntu-latest). Edit #[cfg(target_os = "macos")] / #[cfg(target_os = "windows")] blocks directly.'
-                  printf '5. TARGETED VERIFY: Run cargo check --manifest-path %s --lib --bins --tests once after editing and fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
+                  printf '%s\n' '3. NO NEW HEAVY CRATES: Stick to existing Cargo.toml / package.json dependencies. Never desync Cargo.lock.'
+                  printf '%s\n' '4. CROSS-PLATFORM MATRIX: Upstream builds on Ubuntu 22.04, Windows, and macOS. Preserve #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] signatures.'
+                  printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all relevant Node.js tests.'
                   printf '%s\n' '6. FINAL OUTPUT: After verifying, end your response with:'
                   printf '%s\n' 'PR_SUMMARY:'
                   printf '%s\n' '- <1 to 3 concise bullets describing only HOW you fixed/approached the issue — no issue restatement, no file counts>'
                 } > "$PROMPT_FILE"
               else
                 {
-                  printf 'ROLE: Senior Rust/Tauri engineer making a minimal, surgical fix for upstream issue #%s in %s.\n\n' "$ISSUE_NUM" "$UPSTREAM"
+                  printf 'ROLE: Senior Rust/Tauri engineer making a minimal, CI-passing fix for upstream issue #%s in %s.\n\n' "$ISSUE_NUM" "$UPSTREAM"
                   printf 'ISSUE CONTEXT (manifest: %s, full repo_files at %s):\n%s\n\n' "$CARGO_PATH" "$ISSUE_FILE" "$ISSUE_SNAPSHOT"
-                  printf '%s\n' 'STRICT EXECUTION RULES:'
-                  printf '%s\n' '1. ZERO-FLUFF START: Do NOT run directory listings or broad searches first. Open the exact file(s) from candidate_code_hits / tauri_commands immediately.'
-                  printf '%s\n' '2. SURGICAL EDIT: Apply the smallest complete patch on Turn 2 using your file-editing tool. Never reformat untouched lines or modify unrelated files.'
-                  printf '%s\n' '3. NO NEW HEAVY CRATES: Solve using existing Cargo.toml / package.json dependencies whenever possible.'
-                  printf '%s\n' '4. CROSS-PLATFORM CI: Runner is Linux (ubuntu-latest). Edit #[cfg(target_os = "macos")] / #[cfg(target_os = "windows")] blocks directly.'
-                  printf '5. TARGETED VERIFY: Run cargo check --manifest-path %s --lib --bins --tests once after editing and fix any compiler error immediately. Leave zero untracked temp files.\n' "$CARGO_PATH"
+                  printf '%s\n' 'STRICT EXECUTION & UPSTREAM CHECK.YML RULES:'
+                  printf '%s\n' '1. ZERO-FLUFF START: Open the exact file(s) from candidate_code_hits / tauri_commands immediately. Do NOT run directory listings.'
+                  printf '%s\n' '2. SURGICAL EDIT: Apply the smallest complete patch on Turn 2. Never reformat untouched lines or modify unrelated files.'
+                  printf '%s\n' '3. NO NEW HEAVY CRATES: Solve using existing Cargo.toml / package.json dependencies. Never desync Cargo.lock.'
+                  printf '%s\n' '4. CROSS-PLATFORM MATRIX: Upstream builds on Ubuntu 22.04, Windows, and macOS. Preserve #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] signatures.'
+                  printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all relevant Node.js tests.'
                   printf '%s\n' '6. ALREADY SOLVED: Only if the issue is 100% already resolved on master, output ALREADY_FIXED: <file>:<line> and exit.'
                   printf '%s\n' '7. FINAL OUTPUT: After verifying, end your response with:'
                   printf '%s\n' 'PR_SUMMARY:'
@@ -823,7 +866,7 @@ jobs:
                 echo "::group::#${ISSUE_NUM} — ${model} (timeout ${TIMEOUT_MINS}m)"
                 CURRENT_PROMPT="$BASE_PROMPT_TEXT"
                 if [ -n "$PREV_FAILURE" ]; then
-                  CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS ATTEMPT FAILED:\n%s\nFix the exact error above and apply a clean compiling patch now.\n' "$BASE_PROMPT_TEXT" "$PREV_FAILURE")
+                  CURRENT_PROMPT=$(printf '%s\n\nPREVIOUS ATTEMPT FAILED:\n%s\nFix the exact error above and apply a clean CI-passing patch now.\n' "$BASE_PROMPT_TEXT" "$PREV_FAILURE")
                 fi
 
                 timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$CURRENT_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
@@ -840,7 +883,7 @@ jobs:
                 REAL_CHANGES=$(git status --porcelain | grep -vE '^\?\? \.' || true)
 
                 if [ -z "$REAL_CHANGES" ] && printf '%s' "$DIAG" | grep -qE '^(NO_EDITS)' && ! grep -q 'ALREADY_FIXED:' "$LOG_FILE"; then
-                  NUDGE_PROMPT=$(printf '%s\n\nCRITICAL: Your working tree has 0 edits. Skip all prose and immediately call your file-editing tool to apply the fix now, then verify with cargo check.' "$CURRENT_PROMPT")
+                  NUDGE_PROMPT=$(printf '%s\n\nCRITICAL: Your working tree has 0 edits. Skip all prose and immediately call your file-editing tool to apply the fix now.' "$CURRENT_PROMPT")
                   : > "$LOG_FILE"
                   timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$NUDGE_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
                   tail -c 65536 "$LOG_FILE" || true
@@ -855,33 +898,33 @@ jobs:
                 fi
 
                 if [ -n "$REAL_CHANGES" ]; then
-                  if printf '%s\n' "$REAL_CHANGES" | grep -qE ' (src/|index\.html|package\.json)' && [ -f "package.json" ] && jq -e '.scripts.build' package.json >/dev/null 2>&1; then
-                    if [ -f "bun.lockb" ] || [ -f "bun.lock" ]; then
-                      bun run build >/dev/null 2>&1 || true
-                    elif [ -f "pnpm-lock.yaml" ]; then
-                      pnpm build >/dev/null 2>&1 || true
-                    elif [ -f "yarn.lock" ]; then
-                      yarn build >/dev/null 2>&1 || true
-                    else
-                      npm run build >/dev/null 2>&1 || true
-                    fi
+                  if verify_all_gates; then
+                    SOLVED=1
+                    USED_MODEL="$model"
+                    FIX_SUMMARY=$(extract_pr_summary "$LOG_FILE" || true)
+                    break
                   fi
 
-                  if CHECK_OUT=$(cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests 2>&1); then
-                    if [ "${RUN_TESTS}" != "true" ] || TEST_OUT=$(cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast 2>&1); then
-                      SOLVED=1
-                      USED_MODEL="$model"
-                      FIX_SUMMARY=$(extract_pr_summary "$LOG_FILE" || true)
-                      break
-                    else
-                      TEST_SNIPPET=$(printf '%s' "$TEST_OUT" | grep -E 'FAILED|error(\[E[0-9]+\])?:' | head -n 4 | tr '\r\n|' '   ' | cut -c1-220)
-                      PREV_FAILURE="${SHORT_MODEL} failed cargo test: ${TEST_SNIPPET}"
-                      ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: cargo test failed; "
-                    fi
+                  # Same-model 1-turn self-repair pass before discarding working tree
+                  echo "::warning::${SHORT_MODEL} hit gate error (${GATE_ERROR}) — attempting in-place self-repair."
+                  REPAIR_PROMPT=$(printf '%s\n\nYour current edits are still in the working tree, but upstream check.yml gate failed:\n%s\nFix ONLY this failure in place, keep your valid changes, and end with PR_SUMMARY: bullets.' "$CURRENT_PROMPT" "$GATE_ERROR")
+                  : > "$LOG_FILE"
+                  timeout -k 10 "${TIMEOUT_MINS}m" opencode run --auto -m "$model" "$REPAIR_PROMPT" < /dev/null > "$LOG_FILE" 2>&1 || EXIT_CODE=$?
+                  tail -c 65536 "$LOG_FILE" || true
+
+                  if [ -z "${WORKFLOW_PAT:-}" ] && [ -d ".github/workflows" ]; then
+                    git checkout "$BASE_REF" -- .github/workflows 2>/dev/null || true
+                    git clean -fd .github/workflows 2>/dev/null || true
+                  fi
+
+                  if verify_all_gates; then
+                    SOLVED=1
+                    USED_MODEL="$model"
+                    FIX_SUMMARY=$(extract_pr_summary "$LOG_FILE" || true)
+                    break
                   else
-                    CHECK_ERR=$(printf '%s' "$CHECK_OUT" | grep -E '^error(\[E[0-9]+\])?:|-->' | head -n 6 | tr '\r\n|' '   ' | cut -c1-280)
-                    PREV_FAILURE="${SHORT_MODEL} failed cargo check: ${CHECK_ERR}"
-                    ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: cargo check failed (${CHECK_ERR}); "
+                    PREV_FAILURE="${SHORT_MODEL} failed check.yml gate: ${GATE_ERROR}"
+                    ATTEMPT_NOTES="${ATTEMPT_NOTES}${SHORT_MODEL}: ${GATE_ERROR}; "
                   fi
                 else
                   PREV_FAILURE="${DIAG}"
@@ -900,10 +943,8 @@ jobs:
               rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_JSON"
 
               if [ "$SOLVED" -ne 1 ] && [ "$IMPROVING_MODE" -eq 1 ] && [ "$HAS_EXISTING_DIFF" -eq 1 ]; then
-                if cargo check --manifest-path "$CARGO_PATH" --lib --bins --tests >/dev/null 2>&1; then
-                  if [ "${RUN_TESTS}" != "true" ] || cargo test --manifest-path "$CARGO_PATH" --lib --bins --tests --no-fail-fast >/dev/null 2>&1; then
-                    ALREADY_UP_TO_DATE=1
-                  fi
+                if verify_all_gates; then
+                  ALREADY_UP_TO_DATE=1
                 fi
               fi
 
