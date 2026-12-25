@@ -35,7 +35,7 @@ on:
         required: false
         default: true
       multi_item_issue:
-        description: "Force multi-item mode (also auto-enabled when an issue has 2+ ### N. headings or - [ ] items)"
+        description: "Enable multi-item mode for tracking issues (only splits when checked or when item_range is set)"
         type: boolean
         required: false
         default: false
@@ -236,6 +236,7 @@ jobs:
           node --version 2>/dev/null || echo "node --version unavailable"
           echo "Selected free models: ${FREE_MODELS}"
           echo "Model timeout: ${TIMEOUT_MINS}m per attempt"
+          echo "Multi-item mode: ${MULTI_ITEM} (item_range: ${ITEM_RANGE:-none})"
           echo "============================"
 
           {
@@ -246,7 +247,7 @@ jobs:
             echo "- **Models (max 3 × ${TIMEOUT_MINS}m):** \`${FREE_MODELS}\`"
             echo "- **Push auth:** \`${TOKEN_MODE}\`"
             echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${EXPLICIT_TARGETS:+ (\`${EXPLICIT_TARGETS}\`)}${ALL_FORK_BRANCHES:+ (auto-discovered: \`${ALL_FORK_BRANCHES}\`)}"
-            echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (auto-detects \`### N.\` headings & \`- [ ]\` checklists)"
+            echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (strict: only splits when checked or \`item_range\` is set)"
             echo "- **Item range filter:** \`${ITEM_RANGE:-all}\`"
             echo "- **Job timeout guard:** \`340m soft cutoff / 355m hard limit\` (progressive push per solved sub-item)"
             echo "- **Verification gates:** \`cargo fmt --check\`, \`cargo clippy --locked -- -D warnings\`, \`cargo build --locked\`${RUN_TESTS:+ (\`+ cargo test --locked + 13 Node.js test suites\`)}"
@@ -317,7 +318,6 @@ jobs:
             local out=""
             GATE_ERROR=""
 
-            # Auto-format Rust edits so trivial whitespace never fails CI
             (cd "$CARGO_DIR" && cargo fmt >/dev/null 2>&1) || true
 
             if ! out=$(cd "$CARGO_DIR" && cargo fmt --check 2>&1); then
@@ -529,12 +529,17 @@ jobs:
 
               ISSUE_SNAPSHOT=$(jq -c '{issue, state, title, body, comments, cargo_manifest, candidate_code_hits, tauri_commands}' "$ISSUE_FILE")
 
-              python3 - "$BODY_FILE" "$SUBITEMS_JSON" <<'PYEOF'
+              # STRICT MULTI-ITEM MODE: only split when explicitly requested via multi_item_issue=true or item_range
+              USE_MULTI=0
+              SUBITEM_COUNT=0
+              if [ "${MULTI_ITEM}" = "true" ] || [ -n "${ITEM_RANGE:-}" ]; then
+                python3 - "$BODY_FILE" "$SUBITEMS_JSON" <<'PYEOF'
           import json, re, sys
           with open(sys.argv[1], "r", encoding="utf-8", errors="replace") as f:
               text = f.read()
 
           items = []
+          # Only match explicit ### N. headings or - [ ] / * [ ] task checklists (never plain numbered "Steps to Reproduce")
           heading_matches = list(re.finditer(r'(?m)^#{2,4}\s+(\d+)[\.\)]\s+(.+)$', text))
           if len(heading_matches) >= 2:
               for i, m in enumerate(heading_matches):
@@ -545,7 +550,7 @@ jobs:
                   items.append({"num": m.group(1), "title": title, "detail": detail})
           else:
               for line in text.splitlines():
-                  m = re.match(r'^\s*(?:-\s*\[\s\]\s*(?:#?\d+[\.\):]?\s*)?|\d+\.\s*\[\s\]\s*|\d+\.\s+)(.+)$', line)
+                  m = re.match(r'^\s*(?:[-*]\s*\[\s\]\s*(?:#?\d+[\.\):]?\s*)?|\d+\.\s*\[\s\]\s*)(.+)$', line)
                   if m:
                       t = m.group(1).strip()
                       if t:
@@ -554,11 +559,12 @@ jobs:
           with open(sys.argv[2], "w", encoding="utf-8") as f:
               json.dump(items, f)
           PYEOF
-
-              SUBITEM_COUNT=$(jq 'length' "$SUBITEMS_JSON")
-              USE_MULTI=0
-              if [ "$SUBITEM_COUNT" -ge 2 ]; then
-                USE_MULTI=1
+                SUBITEM_COUNT=$(jq 'length' "$SUBITEMS_JSON")
+                if [ "$SUBITEM_COUNT" -ge 2 ]; then
+                  USE_MULTI=1
+                else
+                  echo "::notice::multi_item_issue was enabled for #${ISSUE_NUM}, but fewer than 2 explicit ### N. headings or - [ ] checklists were found; running as single issue."
+                fi
               fi
 
               if [ "$USE_MULTI" -eq 1 ]; then
@@ -609,7 +615,7 @@ jobs:
                     printf '%s\n' '2. SURGICAL EDIT: Apply the smallest complete fix on Turn 2. Do NOT reformat untouched lines or modify unrelated files.'
                     printf '%s\n' '3. NO NEW HEAVY CRATES: Solve using existing Cargo.toml / package.json dependencies. Never desync Cargo.lock (--locked is enforced).'
                     printf '%s\n' '4. CROSS-PLATFORM MATRIX: Upstream builds on Ubuntu 22.04, Windows, and macOS. Preserve #[cfg(target_os = "windows")] and #[cfg(target_os = "macos")] signatures and imports.'
-                    printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all relevant Node.js tests (bridge, comboToAccelerator, dialog, i18n, panel, notifications, privacy, upsell, media, media-audio, notes, suppress-web-notification-sounds, profiles).'
+                    printf '%s\n' '5. HARD CI GATES: Your patch MUST pass cargo fmt --check, cargo clippy --locked -- -D warnings, cargo build --locked, cargo test --locked, and all relevant Node.js tests.'
                     printf '%s\n' '6. ALREADY SOLVED: Only if this exact sub-item is 100% already implemented on master or in the cumulative diff above, output ALREADY_FIXED: <file>:<line> and exit.'
                     printf '%s\n' '7. FINAL OUTPUT: After verifying, end your response with:'
                     printf '%s\n' 'PR_SUMMARY:'
@@ -686,7 +692,6 @@ jobs:
                         break
                       fi
 
-                      # Same-model 1-turn self-repair pass before discarding working tree
                       echo "::warning::${SHORT_MODEL} hit gate error (${GATE_ERROR}) — attempting in-place self-repair."
                       REPAIR_PROMPT=$(printf '%s\n\nYour current edits are still in the working tree, but upstream check.yml gate failed:\n%s\nFix ONLY this failure in place, keep your valid changes, and end with PR_SUMMARY: bullets.' "$CURRENT_PROMPT" "$GATE_ERROR")
                       : > "$LOG_FILE"
@@ -905,7 +910,6 @@ jobs:
                     break
                   fi
 
-                  # Same-model 1-turn self-repair pass before discarding working tree
                   echo "::warning::${SHORT_MODEL} hit gate error (${GATE_ERROR}) — attempting in-place self-repair."
                   REPAIR_PROMPT=$(printf '%s\n\nYour current edits are still in the working tree, but upstream check.yml gate failed:\n%s\nFix ONLY this failure in place, keep your valid changes, and end with PR_SUMMARY: bullets.' "$CURRENT_PROMPT" "$GATE_ERROR")
                   : > "$LOG_FILE"
