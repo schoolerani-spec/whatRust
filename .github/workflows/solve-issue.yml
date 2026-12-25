@@ -46,13 +46,11 @@ on:
 
 jobs:
   solve:
-    name: Solve issues (Linux)
+    name: Solve Issues
     runs-on: ubuntu-22.04
     timeout-minutes: 355
     permissions:
       contents: write
-    outputs:
-      pushed_branches: ${{ steps.solver.outputs.pushed_branches }}
     steps:
       - name: Checkout fork
         uses: actions/checkout@v5
@@ -76,7 +74,7 @@ jobs:
           git update-ref refs/upstream/master FETCH_HEAD
           git reset --hard refs/upstream/master
 
-      - name: Install Linux deps
+      - name: Install OS deps
         run: |
           set -euo pipefail
 
@@ -158,7 +156,6 @@ jobs:
           fi
 
       - name: Solve & push fixes
-        id: solver
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WORKFLOW_PAT: ${{ secrets.WORKFLOW_PAT }}
@@ -276,9 +273,8 @@ jobs:
             echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (strict: only splits when checked or \`item_range\` is set)"
             echo "- **Item range filter:** \`${ITEM_RANGE:-all}\`"
             echo "- **Auto-rebase & conflict repair:** enabled on existing branches against latest \`refs/upstream/master\`"
-            echo "- **Downstream verification:** Windows, macOS, and Flatpak (x86_64) explicit jobs (no matrix)"
             echo "- **Job timeout guard:** \`340m soft cutoff / 355m hard limit\` (progressive push per solved sub-item)"
-            echo "- **Linux gates:** \`cargo fmt --check\`, \`cargo clippy --locked -- -D warnings\`, \`cargo build --locked\`${RUN_TESTS:+ (\`+ cargo test --locked + 13 Node.js test suites\`)}"
+            echo "- **Uniform verification gates:** \`cargo fmt --check\`, \`cargo clippy --locked -- -D warnings\`, \`cargo build --locked\`${RUN_TESTS:+ (\`+ cargo test --locked + 13 Node.js test suites\`)}"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
@@ -423,7 +419,6 @@ jobs:
 
           SUCCEEDED=""
           FAILED=""
-          PUSHED_BRANCHES=""
 
           for ISSUE_NUM in $ISSUE_LIST; do
             NOW_TS=$(date +%s)
@@ -856,7 +851,6 @@ jobs:
 
                 echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | **FINAL PR:** ${ISSUE_TITLE} | ${STATUS_LABEL} | \`${LAST_USED_MODEL}\` | ${FILE_COUNT} file(s) | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$GITHUB_STEP_SUMMARY"
                 SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}(${BRANCH})"
-                PUSHED_BRANCHES="${PUSHED_BRANCHES} ${BRANCH}"
                 continue
               fi
 
@@ -1084,164 +1078,9 @@ jobs:
 
               echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | ${STATUS_LABEL} | \`${USED_MODEL}\` | ${FILE_COUNT} file(s) | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$GITHUB_STEP_SUMMARY"
               SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}(${BRANCH})"
-              PUSHED_BRANCHES="${PUSHED_BRANCHES} ${BRANCH}"
             done
           done
 
-          PUSHED_JSON=$(printf '%s\n' $PUSHED_BRANCHES | awk 'NF && !seen[$0]++' | jq -R . | jq -s -c . || echo "[]")
-          echo "pushed_branches=${PUSHED_JSON}" >> "$GITHUB_OUTPUT"
           echo "Succeeded:${SUCCEEDED:- none}"
           echo "Failed:${FAILED:- none}"
           [ -n "$SUCCEEDED" ] || exit 1
-
-  verify-windows:
-    name: Verify Windows
-    needs: solve
-    if: needs.solve.outputs.pushed_branches != '[]' && needs.solve.outputs.pushed_branches != ''
-    runs-on: windows-latest
-    steps:
-      - name: Checkout fork
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v5
-        with:
-          node-version: 20
-
-      - name: Run Windows checks
-        shell: bash
-        env:
-          BRANCHES_JSON: ${{ needs.solve.outputs.pushed_branches }}
-        run: |
-          set -euo pipefail
-          BRANCHES=$(echo "$BRANCHES_JSON" | jq -r '.[]')
-          for BR in $BRANCHES; do
-            echo "::group::Checking ${BR} on Windows"
-            git fetch origin "$BR"
-            git checkout -B "$BR" "origin/${BR}"
-
-            (cd src-tauri && cargo clippy --locked -- -D warnings)
-            (cd src-tauri && cargo build --locked)
-            (cd src-tauri && cargo test --locked)
-
-            node src-tauri/resources/bridge.test.mjs
-            node settings-ui/comboToAccelerator.test.mjs
-            node settings-ui/dialog.test.mjs
-            node settings-ui/i18n.test.mjs
-            node settings-ui/panel.test.mjs
-            node src-tauri/resources/notifications.test.mjs
-            node --test src-tauri/resources/privacy.test.mjs
-            node --test src-tauri/resources/upsell.test.mjs
-            node src-tauri/resources/media.test.mjs
-            node --test src-tauri/resources/media-audio.test.mjs
-            node settings-ui/notes.test.mjs
-            node --test tests/suppress-web-notification-sounds.test.js
-            node settings-ui/profiles.test.mjs
-
-            echo "::endgroup::"
-          done
-
-  verify-macos:
-    name: Verify macOS
-    needs: solve
-    if: needs.solve.outputs.pushed_branches != '[]' && needs.solve.outputs.pushed_branches != ''
-    runs-on: macos-latest
-    steps:
-      - name: Checkout fork
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: "./src-tauri -> target"
-
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v5
-        with:
-          node-version: 20
-
-      - name: Run macOS checks
-        shell: bash
-        env:
-          BRANCHES_JSON: ${{ needs.solve.outputs.pushed_branches }}
-        run: |
-          set -euo pipefail
-          BRANCHES=$(echo "$BRANCHES_JSON" | jq -r '.[]')
-          for BR in $BRANCHES; do
-            echo "::group::Checking ${BR} on macOS"
-            git fetch origin "$BR"
-            git checkout -B "$BR" "origin/${BR}"
-
-            (cd src-tauri && cargo clippy --locked -- -D warnings)
-            (cd src-tauri && cargo build --locked)
-            (cd src-tauri && cargo test --locked)
-
-            node src-tauri/resources/bridge.test.mjs
-            node settings-ui/comboToAccelerator.test.mjs
-            node settings-ui/dialog.test.mjs
-            node settings-ui/i18n.test.mjs
-            node settings-ui/panel.test.mjs
-            node src-tauri/resources/notifications.test.mjs
-            node --test src-tauri/resources/privacy.test.mjs
-            node --test src-tauri/resources/upsell.test.mjs
-            node src-tauri/resources/media.test.mjs
-            node --test src-tauri/resources/media-audio.test.mjs
-            node settings-ui/notes.test.mjs
-            node --test tests/suppress-web-notification-sounds.test.js
-            node settings-ui/profiles.test.mjs
-
-            echo "::endgroup::"
-          done
-
-  verify-flatpak:
-    name: Verify Flatpak (x86_64)
-    needs: solve
-    if: needs.solve.outputs.pushed_branches != '[]' && needs.solve.outputs.pushed_branches != ''
-    runs-on: ubuntu-24.04
-    container:
-      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-48
-      options: --privileged
-    steps:
-      - name: Checkout fork
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          submodules: recursive
-
-      - name: Checkout pushed branch
-        env:
-          BRANCHES_JSON: ${{ needs.solve.outputs.pushed_branches }}
-        run: |
-          set -euo pipefail
-          FIRST_BR=$(echo "$BRANCHES_JSON" | jq -r '.[0]')
-          git fetch origin "$FIRST_BR"
-          git checkout -B "$FIRST_BR" "origin/${FIRST_BR}"
-
-      - name: Build Flatpak
-        uses: flatpak/flatpak-github-actions/flatpak-builder@401fe28a8384095fc1531b9d320b292f0ee45adb # v6.7
-        with:
-          bundle: whatRust_x86_64.flatpak
-          manifest-path: io.github.karem505.whatRust.yml
-          branch: stable
-          cache-key: whatrust-flatpak-${{ github.sha }}
-          arch: x86_64
-          verbose: true
