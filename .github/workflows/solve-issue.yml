@@ -526,7 +526,7 @@ jobs:
                 sleep 2
                 if ! GH_ERR=$(gh issue view "$ISSUE_NUM" --repo "$UPSTREAM" --json title,body,comments,state 2>&1 > "$ISSUE_FILE"); then
                   CLEAN_GH_ERR=$(printf '%s' "$GH_ERR" | tr '\r\n|' '   ' | cut -c1-120)
-                  rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_JSON"
+                  rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$SUBITEMS_JSON"
                   git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
                   git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
                   FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
@@ -821,7 +821,7 @@ jobs:
                 fi
               fi
 
-              rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$SUBITEMS_JSON"
+              rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$SUBITEMS_JSON"
               git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
               git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
             done
@@ -834,6 +834,23 @@ jobs:
 
           if [ -z "$SUCCEEDED" ] && [ -n "$FAILED" ]; then
             exit 1
+          fi
+
+      - name: Upload solve logs
+        id: upload_solve_logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: solve-logs
+          path: /tmp/opencode-*.txt
+          if-no-files-found: ignore
+
+      - name: Link solve logs in summary
+        if: always()
+        run: |
+          if [ -n "${{ steps.upload_solve_logs.outputs.artifact-url }}" ]; then
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+            echo "📥 **Solve Logs:** [Download solve-logs.zip](${{ steps.upload_solve_logs.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
           fi
 
   verify-cross-platform:
@@ -893,11 +910,20 @@ jobs:
           done
 
       - name: Upload macOS/Windows logs
+        id: upload_verify_logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: verify-logs-${{ matrix.platform }}
           path: ci-logs/
+          if-no-files-found: ignore
+
+      - name: Link verify logs in summary
+        if: always()
+        run: |
+          if [ -n "${{ steps.upload_verify_logs.outputs.artifact-url }}" ]; then
+            echo "📥 **Verify Logs (${{ matrix.platform }}):** [Download verify-logs-${{ matrix.platform }}.zip](${{ steps.upload_verify_logs.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
   verify-flatpak:
     name: Verify Flatpak (x86_64)
@@ -930,3 +956,21 @@ jobs:
           cache-key: whatrust-flatpak-${{ github.sha }}
           arch: x86_64
           verbose: true
+
+      - name: Upload Flatpak logs
+        id: upload_flatpak_logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flatpak-logs-x86_64
+          path: |
+            .flatpak-builder/build/*/*.log
+            *.log
+          if-no-files-found: ignore
+
+      - name: Link Flatpak logs in summary
+        if: always()
+        run: |
+          if [ -n "${{ steps.upload_flatpak_logs.outputs.artifact-url }}" ]; then
+            echo "📥 **Flatpak Logs (x86_64):** [Download flatpak-logs-x86_64.zip](${{ steps.upload_flatpak_logs.outputs.artifact-url }})" >> "$GITHUB_STEP_SUMMARY"
+          fi
