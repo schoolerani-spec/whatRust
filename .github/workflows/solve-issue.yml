@@ -278,7 +278,7 @@ jobs:
             echo "- **Auto-rebase & conflict repair:** enabled on existing branches against latest \`refs/upstream/master\`"
             echo "- **Job timeout guard:** \`340m soft cutoff / 355m hard limit\` (progressive push per solved sub-item)"
             echo "- **Uniform verification gates:** \`cargo fmt --check\`, \`cargo clippy --locked -- -D warnings\`, \`cargo build --locked\`${RUN_TESTS:+ (\`+ cargo test --locked + 14 Node.js test suites\`)}"
-            echo "- **Cross-platform CI gate:** \`macos-latest\` and \`windows-latest\` run after solve"
+            echo "- **Post-solve CI gates:** \`macos-latest\`, \`windows-latest\`, and \`Flatpak (x86_64)\`"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
@@ -866,25 +866,67 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p ci-logs
           for BRANCH in $BRANCHES; do
             echo "=== Verifying ${BRANCH} on ${{ matrix.platform }} ==="
             git fetch origin "$BRANCH"
             git checkout -B "$BRANCH" "origin/$BRANCH"
-            (cd src-tauri && cargo clippy --locked -- -D warnings)
-            (cd src-tauri && cargo build --locked)
-            (cd src-tauri && cargo test --locked)
-            node src-tauri/resources/bridge.test.mjs
-            node settings-ui/comboToAccelerator.test.mjs
-            node settings-ui/dialog.test.mjs
-            node settings-ui/i18n.test.mjs
-            node settings-ui/panel.test.mjs
-            node src-tauri/resources/notifications.test.mjs
-            node --test src-tauri/resources/privacy.test.mjs
-            node --test src-tauri/resources/sidebar-resize.test.mjs
-            node --test src-tauri/resources/upsell.test.mjs
-            node src-tauri/resources/media.test.mjs
-            node --test src-tauri/resources/media-audio.test.mjs
-            node settings-ui/notes.test.mjs
-            node --test tests/suppress-web-notification-sounds.test.js
-            node settings-ui/profiles.test.mjs
+            (cd src-tauri && cargo clippy --locked -- -D warnings) 2>&1 | tee "ci-logs/clippy-${BRANCH}.log"
+            (cd src-tauri && cargo build --locked) 2>&1 | tee "ci-logs/build-${BRANCH}.log"
+            (cd src-tauri && cargo test --locked) 2>&1 | tee "ci-logs/test-${BRANCH}.log"
+            {
+              node src-tauri/resources/bridge.test.mjs
+              node settings-ui/comboToAccelerator.test.mjs
+              node settings-ui/dialog.test.mjs
+              node settings-ui/i18n.test.mjs
+              node settings-ui/panel.test.mjs
+              node src-tauri/resources/notifications.test.mjs
+              node --test src-tauri/resources/privacy.test.mjs
+              node --test src-tauri/resources/sidebar-resize.test.mjs
+              node --test src-tauri/resources/upsell.test.mjs
+              node src-tauri/resources/media.test.mjs
+              node --test src-tauri/resources/media-audio.test.mjs
+              node settings-ui/notes.test.mjs
+              node --test tests/suppress-web-notification-sounds.test.js
+              node settings-ui/profiles.test.mjs
+            } 2>&1 | tee "ci-logs/node-${BRANCH}.log"
           done
+
+      - name: Upload macOS/Windows logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: verify-logs-${{ matrix.platform }}
+          path: ci-logs/
+
+  verify-flatpak:
+    name: Verify Flatpak (x86_64)
+    needs: solve
+    if: ${{ needs.solve.outputs.branches != '' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-48
+      options: --privileged
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Checkout pushed branch
+        env:
+          BRANCHES: ${{ needs.solve.outputs.branches }}
+        run: |
+          set -euo pipefail
+          FIRST_BRANCH=$(printf '%s' "$BRANCHES" | awk '{print $1}')
+          git fetch origin "$FIRST_BRANCH"
+          git checkout -B "$FIRST_BRANCH" "origin/$FIRST_BRANCH"
+
+      - uses: flatpak/flatpak-github-actions/flatpak-builder@401fe28a8384095fc1531b9d320b292f0ee45adb # v6.7
+        with:
+          bundle: whatRust_x86_64.flatpak
+          manifest-path: io.github.karem505.whatRust.yml
+          branch: stable
+          cache-key: whatrust-flatpak-${{ github.sha }}
+          arch: x86_64
+          verbose: true
