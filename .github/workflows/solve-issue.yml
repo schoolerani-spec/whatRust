@@ -75,7 +75,13 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git config --unset-all http.https://github.com/.extraheader || true
-          git fetch "https://github.com/${REPO}.git" master
+          for attempt in 1 2 3; do
+            if git fetch "https://github.com/${REPO}.git" master; then
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $((attempt * 3))
+          done
           git update-ref refs/upstream/master FETCH_HEAD
           git reset --hard refs/upstream/master
 
@@ -156,11 +162,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f "src-tauri/Cargo.toml" ]; then
-            cargo fetch --manifest-path src-tauri/Cargo.toml
-          elif [ -f "Cargo.toml" ]; then
-            cargo fetch
-          fi
+          for attempt in 1 2 3; do
+            if [ -f "src-tauri/Cargo.toml" ]; then
+              cargo fetch --manifest-path src-tauri/Cargo.toml && break
+            elif [ -f "Cargo.toml" ]; then
+              cargo fetch && break
+            else
+              break
+            fi
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep $((attempt * 3))
+          done
 
       - name: Solve & push fixes
         id: solve_step
@@ -186,6 +198,24 @@ jobs:
           JOB_MAX_SECS=$((340 * 60))
 
           git config --unset-all http.https://github.com/.extraheader || true
+
+          retry_cmd() {
+            local max_attempts=3
+            local delay=3
+            local attempt=1
+            while true; do
+              if "$@"; then
+                return 0
+              fi
+              if [ "$attempt" -ge "$max_attempts" ]; then
+                return 1
+              fi
+              echo "::warning::Command failed (attempt ${attempt}/${max_attempts}), retrying in ${delay}s: $*"
+              sleep "$delay"
+              attempt=$((attempt + 1))
+              delay=$((delay * 2))
+            done
+          }
 
           ISSUE_LIST=$(printf '%s' "$RAW_ISSUES" | tr -cs '0-9' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' - || true)
           if [ -z "$ISSUE_LIST" ]; then
@@ -252,7 +282,7 @@ jobs:
             fi
           fi
 
-          npm install -g opencode-ai@latest
+          retry_cmd npm install -g opencode-ai@latest
           opencode models --refresh >/dev/null 2>&1 || true
 
           ALL_FREE=$(opencode models opencode 2>/dev/null | grep -E '\-free$' || true)
@@ -286,7 +316,7 @@ jobs:
             echo "- **Auto-rebase & conflict repair:** enabled on existing branches against latest \`refs/upstream/master\`"
             echo "- **Job timeout guard:** \`340m soft cutoff / 355m hard limit\`"
             echo "- **Fail-fast verification order:** \`Cargo.toml/Cargo.lock guard\` -> \`cargo fmt --check\` -> \`14 Node.js suites\` -> \`cargo clippy --locked --all-targets -- -D warnings\` -> \`cargo test --locked\`"
-            echo "- **Post-solve CI gates:** exact upstream \`check.yml\` (\`ubuntu-22.04\`, \`windows-latest\`, \`macos-latest\`) and \`flatpak.yml\` (\`x86_64\`)"
+            echo "- **Post-solve CI gates:** \`verify\` (\`ubuntu-latest\`, \`windows-latest\`, \`macos-latest\`) and \`verify-flatpak\` (\`x86_64\`)"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
@@ -506,7 +536,7 @@ jobs:
                 if ! git diff --cached --quiet; then
                   git commit -m "chore: strip .github/workflows changes for token permissions"
                 fi
-                git push -u "$REMOTE_URL" "$target_branch" --force
+                retry_cmd git push -u "$REMOTE_URL" "$target_branch" --force
                 return 2
               else
                 printf '%s\n' "$push_out" >&2
@@ -653,7 +683,7 @@ jobs:
               : > "$DIFF_FILE"
 
               if [ "$BRANCH_EXISTS" -eq 1 ] && [ "${IMPROVE_EXISTING}" = "true" ]; then
-                git fetch "$REMOTE_URL" "${BRANCH}:refs/remotes/fork/${SAFE_BRANCH_ID}"
+                retry_cmd git fetch "$REMOTE_URL" "${BRANCH}:refs/remotes/fork/${SAFE_BRANCH_ID}"
                 git update-ref "refs/base/${SAFE_BRANCH_ID}" "refs/remotes/fork/${SAFE_BRANCH_ID}"
                 git reset --hard "refs/remotes/fork/${SAFE_BRANCH_ID}"
                 git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
@@ -679,15 +709,10 @@ jobs:
                 git update-ref "refs/base/${SAFE_BRANCH_ID}" HEAD
               fi
 
-              GH_ERR=""
-              if ! GH_ERR=$(gh issue view "$ISSUE_NUM" --repo "$UPSTREAM" --json title,body,comments,state 2>&1 > "$ISSUE_FILE"); then
-                sleep 2
-                if ! GH_ERR=$(gh issue view "$ISSUE_NUM" --repo "$UPSTREAM" --json title,body,comments,state 2>&1 > "$ISSUE_FILE"); then
-                  CLEAN_GH_ERR=$(printf '%s' "$GH_ERR" | tr '\r\n|' '   ' | cut -c1-120)
-                  FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
-                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Fetch error* | Failed (${CLEAN_GH_ERR:-Issue not found}) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
-                  continue
-                fi
+              if ! retry_cmd gh issue view "$ISSUE_NUM" --repo "$UPSTREAM" --json title,body,comments,state > "$ISSUE_FILE"; then
+                FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Fetch error* | Failed (Issue not found or GitHub API unavailable) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                continue
               fi
 
               ISSUE_TITLE=$(jq -r '.title // "Untitled"' "$ISSUE_FILE" | tr '|\r\n`' '-   "' | tr -s ' ' | cut -c1-100)
@@ -863,21 +888,22 @@ jobs:
     name: Verify (${{ matrix.platform }})
     needs: [solve]
     if: needs.solve.result == 'success' && needs.solve.outputs.branches != ''
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: ubuntu-22.04
+          - platform: ubuntu-latest
           - platform: windows-latest
           - platform: macos-latest
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.solve.outputs.branches }}
 
       - name: Install Linux deps
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-latest'
         run: |
           sudo apt update
           sudo apt install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
@@ -890,7 +916,7 @@ jobs:
           workspaces: "./src-tauri -> target"
 
       - name: cargo fmt
-        if: matrix.platform == 'ubuntu-22.04'
+        if: matrix.platform == 'ubuntu-latest'
         working-directory: src-tauri
         run: cargo fmt --check
 
@@ -906,7 +932,7 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
 
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 20
 
@@ -956,12 +982,13 @@ jobs:
     name: Flatpak (x86_64)
     needs: [solve]
     if: needs.solve.result == 'success' && needs.solve.outputs.branches != ''
+    timeout-minutes: 60
     runs-on: ubuntu-24.04
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-48
       options: --privileged
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.solve.outputs.branches }}
           submodules: recursive
