@@ -12,9 +12,9 @@ on:
         required: false
         default: ""
       model_timeout:
-        description: "Minutes per standard model attempt (default 15; hy4-flash-free gets +5m, max 25)"
+        description: "Minutes per standard model attempt (default 8; hy4-flash-free gets +4m, max 20)"
         required: false
-        default: "15"
+        default: "8"
       hy4_first:
         description: "Try opencode/hy4-flash-free first (instead of last)"
         type: boolean
@@ -232,12 +232,12 @@ jobs:
           ISSUE_TOTAL=$(printf '%s\n' $ISSUE_LIST | wc -l | tr -d ' ')
 
           TIMEOUT_MINS=$(printf '%s' "$RAW_TIMEOUT" | tr -cd '0-9')
-          [ -z "$TIMEOUT_MINS" ] && TIMEOUT_MINS=15
+          [ -z "$TIMEOUT_MINS" ] && TIMEOUT_MINS=8
           [ "$TIMEOUT_MINS" -lt 2 ] && TIMEOUT_MINS=2
-          [ "$TIMEOUT_MINS" -gt 25 ] && TIMEOUT_MINS=25
+          [ "$TIMEOUT_MINS" -gt 20 ] && TIMEOUT_MINS=20
 
-          HY_TIMEOUT_MINS=$((TIMEOUT_MINS + 5))
-          [ "$HY_TIMEOUT_MINS" -gt 25 ] && HY_TIMEOUT_MINS=25
+          HY_TIMEOUT_MINS=$((TIMEOUT_MINS + 4))
+          [ "$HY_TIMEOUT_MINS" -gt 20 ] && HY_TIMEOUT_MINS=20
 
           RANGE_START=""
           RANGE_END=""
@@ -293,17 +293,17 @@ jobs:
           opencode models --refresh >/dev/null 2>&1 || true
 
           ALL_FREE=$(opencode models opencode 2>/dev/null | grep -E '\-free$' || true)
-          MID_FREE=$(echo "$ALL_FREE" | grep -Ev 'deepseek-v4\.1-flash-free|hy4-flash-free' | head -n 3 | paste -sd ' ' - || true)
+          MID_FREE=$(echo "$ALL_FREE" | grep -Ev 'deepseek-v4\.1-flash-free|hy4-flash-free' | head -n 1 | paste -sd ' ' - || true)
 
           if [ "${HY4_FIRST}" = "true" ]; then
-            # hy4_first checked: 1) hy4-flash-free, 2) deepseek-v4.1-flash-free, 3) up to 3 dynamic free fallbacks
+            # hy4_first checked: 1) hy4-flash-free, 2) deepseek-v4.1-flash-free, 3) 1 dynamic fallback
             FREE_MODELS=$(printf "%s\n%s\n%s\n" \
               "opencode/hy4-flash-free" \
               "opencode/deepseek-v4.1-flash-free" \
               "$(echo "$MID_FREE" | tr ' ' '\n')" \
               | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
           else
-            # default: 1) deepseek-v4.1-flash-free, 2) up to 3 dynamic free fallbacks, 3) hy4-flash-free strictly LAST
+            # default: 1) deepseek-v4.1-flash-free, 2) 1 dynamic fallback, 3) hy4-flash-free strictly LAST
             FREE_MODELS=$(printf "%s\n%s\n%s\n" \
               "opencode/deepseek-v4.1-flash-free" \
               "$(echo "$MID_FREE" | tr ' ' '\n')" \
@@ -316,7 +316,7 @@ jobs:
           node --version 2>/dev/null || echo "node --version unavailable"
           echo "Selected free models (priority order): ${FREE_MODELS}"
           echo "hy4_first: ${HY4_FIRST}"
-          echo "Timeouts: standard=${TIMEOUT_MINS}m, hy4-flash-free=${HY_TIMEOUT_MINS}m"
+          echo "Timeouts: standard=${TIMEOUT_MINS}m, hy4-flash-free=${HY_TIMEOUT_MINS}m (90s stall watchdog enabled)"
           echo "Multi-item mode: ${MULTI_ITEM} (item_range: ${ITEM_RANGE:-none})"
           echo "============================"
 
@@ -325,7 +325,7 @@ jobs:
             echo ""
             echo "- **Issues queued:** \`${ISSUE_LIST}\`"
             echo "- **Cargo manifest:** \`${CARGO_PATH}\`"
-            echo "- **Models (priority order):** \`${FREE_MODELS}\` (standard: \`${TIMEOUT_MINS}m\`, \`hy4-flash-free\`: \`${HY_TIMEOUT_MINS}m\`, \`hy4_first=${HY4_FIRST}\`)"
+            echo "- **Models (priority order):** \`${FREE_MODELS}\` (standard: \`${TIMEOUT_MINS}m\`, \`hy4-flash-free\`: \`${HY_TIMEOUT_MINS}m\`, \`hy4_first=${HY4_FIRST}\`, stall watchdog: \`90s\`)"
             echo "- **Push auth:** \`${TOKEN_MODE}\`"
             echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${EXPLICIT_TARGETS:+ (\`${EXPLICIT_TARGETS}\`)}${ALL_FORK_BRANCHES:+ (auto-discovered: \`${ALL_FORK_BRANCHES}\`)}"
             echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (strict: only splits when checked or \`item_range\` is set)"
@@ -333,7 +333,7 @@ jobs:
             echo "- **Auto-rebase & conflict repair:** enabled on existing branches against latest \`refs/upstream/master\`"
             echo "- **Job timeout guard:** \`340m soft cutoff / 355m hard limit\`"
             echo "- **Fail-fast verification order:** \`Cargo.toml/Cargo.lock guard (staged+unstaged)\` -> \`cargo fmt --check\` -> \`14 Node.js suites\` -> \`cargo clippy --locked --all-targets -- -D warnings\` -> \`cargo test --locked\`"
-            echo "- **Post-solve CI gates:** \`verify\` (\`ubuntu-latest\`, \`windows-latest\`, \`macos-latest\`) and \`verify-flatpak\` (\`x86_64\`)"
+            echo "- **Post-solve CI gates:** \`verify\` (\`ubuntu-22.04\`, \`windows-latest\`, \`macos-latest\` — exact \`check.yml\`) and \`verify-flatpak\` (\`x86_64\` — exact \`flatpak.yml\`)"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
@@ -416,7 +416,7 @@ jobs:
               count=$(printf '%s\n' "$body_bullets" | grep -cE '^- ' || true)
             fi
 
-            # Guarantee at least 2 concrete bullet points using git diff --stat when needed
+            # Guarantee at least 2 concrete bullet points using git diff --name-only when needed
             if [ "$count" -lt 2 ]; then
               local diff_files
               diff_files=$(git diff --name-only refs/upstream/master...HEAD 2>/dev/null | head -n 3 || true)
@@ -451,15 +451,20 @@ jobs:
             local log_file="$1"
             local exit_code="$2"
             local model="$3"
+            local stalled="${4:-0}"
             local bytes=0
+            local tail_msg=""
             if [ -f "$log_file" ]; then
               bytes=$(wc -c < "$log_file" | tr -d ' ')
+              tail_msg=$(tr '\r\n' ' ' < "$log_file" | sed -E 's/  +/ /g' | cut -c1-120)
             fi
-            if [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ]; then
-              if [ "$bytes" -eq 0 ]; then
-                echo "TIMEOUT_EMPTY (${model} hung with 0 bytes of output)"
+            if [ "$stalled" -eq 1 ]; then
+              echo "TIMEOUT_STALLED (${model} stuck at ${bytes}B after 90s: ${tail_msg})"
+            elif [ "$exit_code" -eq 124 ] || [ "$exit_code" -eq 137 ] || [ "$exit_code" -eq 143 ]; then
+              if [ "$bytes" -lt 200 ]; then
+                echo "TIMEOUT_EMPTY (${model} exit ${exit_code}, ${bytes}B: ${tail_msg})"
               else
-                echo "TIMEOUT_ACTIVE (${model} timed out after ${bytes} bytes of output)"
+                echo "TIMEOUT_ACTIVE (${model} exit ${exit_code}, ${bytes}B)"
               fi
             elif grep -qiE '401|unauthorized|not logged in|login required|api key' "$log_file" 2>/dev/null; then
               echo "AUTH_ERROR (${model} auth/login required)"
@@ -470,7 +475,7 @@ jobs:
             elif [ "$bytes" -eq 0 ]; then
               echo "EMPTY_OUTPUT (${model} exited ${exit_code} with 0 bytes)"
             else
-              echo "NO_EDITS (${model} exited ${exit_code}, ${bytes} bytes)"
+              echo "NO_EDITS (${model} exited ${exit_code}, ${bytes}B: ${tail_msg})"
             fi
           }
 
@@ -542,7 +547,7 @@ jobs:
               return 1
             fi
 
-            # 4. Rust tests (compiles binary + tests, avoiding redundant cargo build)
+            # 4. Rust tests (compiles binary + tests)
             if [ "${RUN_TESTS}" = "true" ]; then
               if ! out=$(cd "$CARGO_DIR" && cargo test --locked 2>&1); then
                 printf 'cargo test --locked failed:\n%s\n' "$(printf '%s' "$out" | tail -n 60)" > "$err_file"
@@ -599,10 +604,11 @@ jobs:
               if [ "$MODEL" = "opencode/hy4-flash-free" ]; then
                 attempt_timeout="$HY_TIMEOUT_MINS"
               fi
-              echo "Trying model: ${MODEL} (timeout ${attempt_timeout}m)"
+              echo "Trying model: ${MODEL} (timeout ${attempt_timeout}m, 90s stall watchdog)"
               : > "$log_file"
               rm -f /tmp/pr-summary.md
               local exit_code=0
+              local stalled=0
               local full_prompt=""
               full_prompt="$(cat "$prompt_file")"
               if [ -n "$last_err" ]; then
@@ -611,7 +617,27 @@ jobs:
 
               set +e
               timeout --preserve-status "${attempt_timeout}m" \
-                opencode run --model "$MODEL" "$full_prompt" > "$log_file" 2>&1
+                opencode run --model "$MODEL" "$full_prompt" </dev/null > "$log_file" 2>&1 &
+              local oc_pid=$!
+
+              local elapsed=0
+              while kill -0 "$oc_pid" 2>/dev/null; do
+                sleep 5
+                elapsed=$((elapsed + 5))
+                if [ "$elapsed" -ge 90 ]; then
+                  local cur_bytes
+                  cur_bytes=$(wc -c < "$log_file" 2>/dev/null | tr -d ' ')
+                  if [ "${cur_bytes:-0}" -lt 200 ]; then
+                    stalled=1
+                    kill -TERM "$oc_pid" 2>/dev/null || true
+                    sleep 2
+                    kill -KILL "$oc_pid" 2>/dev/null || true
+                    break
+                  fi
+                fi
+              done
+
+              wait "$oc_pid" 2>/dev/null
               exit_code=$?
               set -e
 
@@ -623,9 +649,14 @@ jobs:
               fi
 
               if git diff --quiet && git diff --cached --quiet && [ -z "$(git ls-files --others --exclude-standard)" ]; then
-                last_short="$(diagnose_attempt "$log_file" "$exit_code" "$MODEL")"
+                last_short="$(diagnose_attempt "$log_file" "$exit_code" "$MODEL" "$stalled")"
                 last_err="$last_short"
                 echo "::warning::${last_short}"
+                if [ -s "$log_file" ]; then
+                  echo "--- Last 10 lines of ${MODEL} log ---"
+                  tail -n 10 "$log_file" || true
+                  echo "-------------------------------------"
+                fi
                 continue
               fi
 
@@ -935,15 +966,15 @@ jobs:
       fail-fast: false
       matrix:
         branch: ${{ fromJson(needs.solve.outputs.branches_json) }}
-        platform: [ubuntu-latest, windows-latest, macos-latest]
+        platform: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ matrix.branch }}
 
       - name: Install Linux deps
-        if: matrix.platform == 'ubuntu-latest'
+        if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt update
           sudo apt install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
@@ -956,7 +987,7 @@ jobs:
           workspaces: "./src-tauri -> target"
 
       - name: cargo fmt
-        if: matrix.platform == 'ubuntu-latest'
+        if: matrix.platform == 'ubuntu-22.04'
         working-directory: src-tauri
         run: cargo fmt --check
 
@@ -972,7 +1003,7 @@ jobs:
         working-directory: src-tauri
         run: cargo test --locked
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
 
@@ -1032,7 +1063,7 @@ jobs:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-48
       options: --privileged
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ matrix.branch }}
           submodules: recursive
