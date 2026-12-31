@@ -609,7 +609,7 @@ jobs:
               local full_prompt=""
               full_prompt="$(cat "$prompt_file")"
               if [ -n "$last_err" ]; then
-                full_prompt="$(printf '%s\n\nPREVIOUS ATTEMPT FAILED VERIFICATION:\n%s\nFix the root cause immediately (including any cross-platform #[cfg(...)] dead-code warnings under -D warnings, and stay strictly inside the repo root) and ensure all checks pass.' "$full_prompt" "$last_err")"
+                full_prompt="$(printf '%s\n\nPREVIOUS ATTEMPT FAILED VERIFICATION:\n%s\nFix the root cause immediately (including any cross-platform #[cfg(...)] dead-code or unused-variable warnings under -D warnings, and stay strictly inside the repo root) and ensure all checks pass.' "$full_prompt" "$last_err")"
               fi
 
               set +e
@@ -867,7 +867,7 @@ jobs:
                 printf '%s\n' '1. WORKSPACE ONLY: Do NOT read or write any file outside the repository root (NEVER access ~/.cargo/registry, /tmp, or external directories — those tool calls are auto-rejected). Use only repository files and existing public APIs/docs already known to you.'
                 printf '%s\n' '2. WRAPPER-FIRST, MINIMAL INTERFERENCE WITH WHATSAPP WEB: Handle as much logic as possible on the native/wrapper side (Rust/Tauri shell, bridge, settings UI, window/tray/notifications). Keep any src-tauri/resources/ changes additive, reversible, scoped, and resilient.'
                 printf '%s\n' '3. FLATPAK & LOCKED BUILD SAFETY: NEVER modify Cargo.toml or Cargo.lock, and do NOT add new crates or external dependencies — --locked and offline Flatpak builds will fail.'
-                printf '%s\n' '4. CROSS-PLATFORM CLIPPY SAFETY: cargo clippy --locked -- -D warnings runs on ubuntu-22.04, windows-latest, and macos-latest. Gate every OS-specific or test-only use, const, fn, struct, and method with matching #[cfg(...)] attributes so zero dead_code or unused warnings occur on any OS. Double-check relative paths in include_str!/include_bytes! (relative to the .rs file).'
+                printf '%s\n' '4. CROSS-PLATFORM CLIPPY SAFETY: cargo clippy --locked -- -D warnings runs on ubuntu-22.04, windows-latest, and macos-latest. Gate every OS-specific or test-only use, const, fn, struct, and method with matching #[cfg(...)] attributes so zero dead_code warnings occur on any OS. For parameters/variables/mut bindings used only on some OSes (e.g. handle, app, window on Linux/Windows but not macOS), prefix them with _ (e.g. _handle), add let _ = handle;, or gate with #[cfg_attr(target_os = "macos", allow(unused_variables))] so zero unused-variables or unused-mut warnings occur. Double-check relative paths in include_str!/include_bytes! (relative to the .rs file).'
                 printf '%s\n' '5. Run cargo fmt inside src-tauri/ before finishing. Ensure cargo fmt --check, cargo clippy --locked --all-targets -- -D warnings, cargo test --locked, and all 14 Node.js tests pass.'
                 printf '%s\n' '6. Never modify .github/workflows/*.'
                 printf '%s\n' '7. Write 2-3 crisp bullet points describing ONLY the concrete changes you made to .pr-summary.md in the repository root (NOT /tmp). ALSO end your final message with:'
