@@ -15,8 +15,8 @@ on:
         description: "Minutes per model attempt (default 10 for all models, max 20)"
         required: false
         default: "10"
-      hy4_first:
-        description: "Try opencode/hy4-flash-free first (instead of third)"
+      nemotron_first:
+        description: "Try opencode/nemotron-3.5-super-vl-free first"
         type: boolean
         required: false
         default: false
@@ -191,7 +191,7 @@ jobs:
           RAW_ISSUES: ${{ inputs.issue_numbers }}
           EXTRA_NOTE: ${{ inputs.extra_instructions }}
           RAW_TIMEOUT: ${{ inputs.model_timeout }}
-          HY4_FIRST: ${{ inputs.hy4_first }}
+          NEMOTRON_FIRST: ${{ inputs.nemotron_first }}
           SKIP_EXISTING: ${{ inputs.skip_existing_branches }}
           IMPROVE_EXISTING: ${{ inputs.improve_existing_branch }}
           RAW_TARGET_BRANCH: ${{ inputs.target_branch }}
@@ -289,21 +289,21 @@ jobs:
           retry_cmd npm install -g opencode-ai@latest
           opencode models --refresh >/dev/null 2>&1 || true
 
-          if [ "${HY4_FIRST}" = "true" ]; then
-            # hy4_first checked: hy4 -> glm -> deepseek -> nemotron (last)
+          if [ "${NEMOTRON_FIRST}" = "true" ]; then
+            # nemotron_first checked: nemotron -> deepseek -> hy4 -> glm (last)
             FREE_MODELS=$(printf "%s\n" \
+              "opencode/nemotron-3.5-super-vl-free" \
+              "opencode/deepseek-v4.1-flash-free" \
               "opencode/hy4-flash-free" \
               "opencode/glm-5.3-flash-free" \
-              "opencode/deepseek-v4.1-flash-free" \
-              "opencode/nemotron-3.5-super-vl-free" \
               | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
           else
-            # default: glm -> deepseek -> hy4 -> nemotron (last)
+            # default: deepseek -> hy4 -> nemotron -> glm (last, currently returning HTTP 500)
             FREE_MODELS=$(printf "%s\n" \
-              "opencode/glm-5.3-flash-free" \
               "opencode/deepseek-v4.1-flash-free" \
               "opencode/hy4-flash-free" \
               "opencode/nemotron-3.5-super-vl-free" \
+              "opencode/glm-5.3-flash-free" \
               | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
           fi
 
@@ -311,7 +311,7 @@ jobs:
           opencode --version 2>/dev/null || echo "opencode --version unavailable"
           node --version 2>/dev/null || echo "node --version unavailable"
           echo "Selected free models (priority order): ${FREE_MODELS}"
-          echo "hy4_first: ${HY4_FIRST}"
+          echo "nemotron_first: ${NEMOTRON_FIRST}"
           echo "Timeout (all models): ${TIMEOUT_MINS}m (90s stall watchdog enabled)"
           echo "Multi-item mode: ${MULTI_ITEM} (item_range: ${ITEM_RANGE:-none})"
           echo "============================"
@@ -321,14 +321,14 @@ jobs:
             echo ""
             echo "- **Issues queued:** \`${ISSUE_LIST}\`"
             echo "- **Cargo manifest:** \`${CARGO_PATH}\`"
-            echo "- **Models (priority order):** \`${FREE_MODELS}\` (timeout: \`${TIMEOUT_MINS}m\` each, \`hy4_first=${HY4_FIRST}\`, stall watchdog: \`90s\`)"
+            echo "- **Models (priority order):** \`${FREE_MODELS}\` (timeout: \`${TIMEOUT_MINS}m\` each, \`nemotron_first=${NEMOTRON_FIRST}\`, stall watchdog: \`90s\`)"
             echo "- **Push auth:** \`${TOKEN_MODE}\`"
             echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${EXPLICIT_TARGETS:+ (\`${EXPLICIT_TARGETS}\`)}${ALL_FORK_BRANCHES:+ (auto-discovered: \`${ALL_FORK_BRANCHES}\`)}"
             echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (strict: only splits when checked or \`item_range\` is set)"
             echo "- **Item range filter:** \`${ITEM_RANGE:-all}\`"
             echo "- **Auto-rebase & conflict repair:** enabled on existing branches against latest \`refs/upstream/master\`"
             echo "- **Job timeout guard:** \`340m soft cutoff / 355m hard limit\`"
-            echo "- **Fail-fast verification order:** \`Cargo.toml/Cargo.lock guard (staged+unstaged)\` -> \`cargo fmt --check\` -> \`14 Node.js suites\` -> \`cargo clippy --locked --all-targets -- -D warnings\` -> \`cargo test --locked\`"
+            echo "- **Fail-fast verification order:** \`Cargo.toml/Cargo.lock guard (staged+unstaged)\` -> \`auto cargo fmt\` -> \`cargo fmt --check\` -> \`14 Node.js suites\` -> \`cargo clippy --locked --all-targets -- -D warnings\` -> \`cargo test --locked\`"
             echo "- **Post-solve CI gates:** \`verify\` (\`ubuntu-22.04\`, \`windows-latest\`, \`macos-latest\` — exact \`check.yml\`) and \`verify-flatpak\` (\`x86_64\` — exact \`flatpak.yml\`)"
             echo ""
             echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
@@ -492,7 +492,8 @@ jobs:
               return 1
             fi
 
-            # 1. Fail-fast: formatting
+            # 1. Auto-format Rust code, then verify formatting passes
+            (cd "$CARGO_DIR" && cargo fmt >/dev/null 2>&1) || true
             if ! out=$(cd "$CARGO_DIR" && cargo fmt --check 2>&1); then
               printf 'cargo fmt --check failed:\n%s\n' "$(printf '%s' "$out" | head -n 40)" > "$err_file"
               GATE_ERROR="$(head -c 1500 "$err_file")"
