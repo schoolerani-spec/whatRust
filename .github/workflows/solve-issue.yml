@@ -16,7 +16,7 @@ on:
         required: false
         default: "10"
       hy4_first:
-        description: "Try opencode/hy4-flash-free first (instead of second last)"
+        description: "Try opencode/hy4-flash-free first (instead of third)"
         type: boolean
         required: false
         default: false
@@ -290,20 +290,18 @@ jobs:
           opencode models --refresh >/dev/null 2>&1 || true
 
           if [ "${HY4_FIRST}" = "true" ]; then
-            # hy4_first checked: hy4 -> glm -> deepseek -> mimo -> nemotron (last)
+            # hy4_first checked: hy4 -> glm -> deepseek -> nemotron (last)
             FREE_MODELS=$(printf "%s\n" \
               "opencode/hy4-flash-free" \
               "opencode/glm-5.3-flash-free" \
               "opencode/deepseek-v4.1-flash-free" \
-              "opencode/mimo-v2.6-flash-free" \
               "opencode/nemotron-3.5-super-vl-free" \
               | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
           else
-            # default: glm -> deepseek -> mimo -> hy4 (second last) -> nemotron (last)
+            # default: glm -> deepseek -> hy4 -> nemotron (last)
             FREE_MODELS=$(printf "%s\n" \
               "opencode/glm-5.3-flash-free" \
               "opencode/deepseek-v4.1-flash-free" \
-              "opencode/mimo-v2.6-flash-free" \
               "opencode/hy4-flash-free" \
               "opencode/nemotron-3.5-super-vl-free" \
               | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
