@@ -350,12 +350,12 @@ jobs:
             echo "- **Fail-fast verification order:** \`Cargo.toml/Cargo.lock guard (staged+unstaged)\` -> \`auto cargo fmt\` -> \`cargo fmt --check\` -> \`14 Node.js suites\` -> \`cargo clippy --locked --all-targets -- -D warnings\` -> \`cargo test --locked\`"
             echo "- **Post-solve CI gates:** \`verify\` (\`ubuntu-22.04\`, \`windows-latest\`, \`macos-latest\` — exact \`check.yml\`) and \`verify-flatpak\` (\`x86_64\` — exact \`flatpak.yml\`)"
             echo ""
-            echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
-            echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
           } >> "$GITHUB_STEP_SUMMARY"
 
           PRECHECK_DETAILS_FILE="/tmp/precheck-summary-rows.md"
           : > "$PRECHECK_DETAILS_FILE"
+          SOLVER_ROWS_FILE="/tmp/solver-summary-rows.md"
+          : > "$SOLVER_ROWS_FILE"
           PR_DETAILS_FILE="/tmp/pr-details-blocks.md"
           : > "$PR_DETAILS_FILE"
           PHASE1_QUEUE_FILE="/tmp/phase1-approved-queue.tsv"
@@ -514,14 +514,17 @@ jobs:
             {
               printf 'ROLE: Senior Rust/Tauri engineer performing a READ-ONLY pre-check for %s.\n' "$UPSTREAM"
               printf 'TASK: Before writing any code, check whether issue #%s (%s) is a real, reproducible bug in the current repository OR a feasible feature that can be implemented cleanly without modifying Cargo.toml/Cargo.lock or breaking offline Flatpak builds.\n\n' "$issue_num" "$issue_title"
+              if [ -n "${EXTRA_NOTE:-}" ]; then
+                printf 'EXTRA INSTRUCTIONS: %s\n\n' "$EXTRA_NOTE"
+              fi
               printf 'ISSUE SNAPSHOT:\n%s\n\n' "$issue_snapshot"
               printf '%s\n' 'RULES:'
               printf '%s\n' '1. READ-ONLY CHECK: Do NOT modify any source files. Do NOT read or write outside the repository root (NEVER access ~/.cargo/registry or /tmp).'
-              printf '%s\n' '2. Write your verdict to .precheck.md in the repository root using EXACTLY this format:'
-              printf '%s\n' 'PROCEED: YES'
+              printf '%s\n' '2. Write your verdict to .precheck.md in the repository root using EXACTLY this format (reason first, then final YES/NO answer):'
               printf '%s\n' 'REASON: <1-2 crisp sentences stating if the bug exists in code / if the feature is feasible, citing file(s) if possible>'
-              printf '%s\n' '   (Use PROCEED: NO if the bug clearly does not exist / is already fixed, or the feature cannot be implemented within Cargo.toml/Cargo.lock and Flatpak constraints.)'
-              printf '%s\n' '3. ALSO repeat those exact two lines (PROCEED: ... and REASON: ...) at the end of your final message.'
+              printf '%s\n' 'ISSUE_VALID: YES'
+              printf '%s\n' '   (Use ISSUE_VALID: NO if the bug clearly does not exist / is already fixed, or the feature cannot be implemented within Cargo.toml/Cargo.lock and Flatpak constraints.)'
+              printf '%s\n' '3. ALSO repeat those exact two lines (REASON: ... and ISSUE_VALID: YES/NO) at the end of your final message.'
             } > "$precheck_prompt_file"
 
             for PMODEL in $PRECHECK_MODELS; do
@@ -575,7 +578,7 @@ jobs:
               parsed=$(python3 - "$raw_verdict" <<'PYEOF'
           import re, sys
           text = re.sub(r'\x1b\[[0-9;]*m', '', sys.argv[1])
-          m_p = re.search(r'PROCEED\s*:\s*(YES|NO)\b', text, re.I)
+          m_p = re.search(r'(?:ISSUE_VALID|PROCEED)\s*:\s*(YES|NO)\b', text, re.I)
           m_r = re.search(r'REASON\s*:\s*([^\n]+)', text, re.I)
           if m_p:
               v = m_p.group(1).upper()
@@ -588,7 +591,7 @@ jobs:
                 PRECHECK_VERDICT="${parsed%%|*}"
                 PRECHECK_REASON="${parsed#*|}"
                 PRECHECK_MODEL="$PMODEL"
-                echo "Pre-check #${issue_num} (${PMODEL}): PROCEED=${PRECHECK_VERDICT} — ${PRECHECK_REASON}"
+                echo "Pre-check #${issue_num} (${PMODEL}): REASON=${PRECHECK_REASON} | ISSUE_VALID=${PRECHECK_VERDICT}"
                 return 0
               else
                 echo "::warning::Pre-check ${PMODEL} produced no verdict for #${issue_num}: $(diagnose_attempt "$precheck_log_file" "$exit_code" "$PMODEL" "$stalled")"
@@ -817,7 +820,7 @@ jobs:
             NOW_TS=$(date +%s)
             if [ $((NOW_TS - JOB_START_TS)) -ge "$JOB_MAX_SECS" ]; then
               echo "::warning::Approaching job timeout (340m). Stopping before #${ISSUE_NUM} so completed work is preserved."
-              echo "| [#${ISSUE_NUM}](https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}) | *Deferred* | Stopped (approaching 355m job timeout) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+              echo "| [#${ISSUE_NUM}](https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}) | *Deferred* | Stopped (approaching 355m job timeout) | - | - | - | - |" >> "$SOLVER_ROWS_FILE"
               break
             fi
 
@@ -832,7 +835,7 @@ jobs:
                   BRANCH_CANDIDATES="$ALL_FORK_BRANCHES"
                 else
                   FAILED="${FAILED} #${ISSUE_NUM}"
-                  echo "| [#${ISSUE_NUM}](https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}) | *No matching branch* | Skipped (No branch matched #${ISSUE_NUM}) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                  echo "| [#${ISSUE_NUM}](https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}) | *No matching branch* | Skipped (No branch matched #${ISSUE_NUM}) | - | - | - | - |" >> "$SOLVER_ROWS_FILE"
                   continue
                 fi
               fi
@@ -864,12 +867,12 @@ jobs:
 
               if [ "${IMPROVE_EXISTING}" = "true" ] && [ "$BRANCH_EXISTS" -eq 0 ]; then
                 FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
-                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Branch not found* | Failed (Branch \`${BRANCH}\` not found on fork) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Branch not found* | Failed (Branch \`${BRANCH}\` not found on fork) | - | - | - | - |" >> "$SOLVER_ROWS_FILE"
                 continue
               fi
 
               if [ "$BRANCH_EXISTS" -eq 1 ] && [ "${IMPROVE_EXISTING}" != "true" ] && [ "${SKIP_EXISTING}" = "true" ]; then
-                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Existing branch* | Skipped | - | - | [View Diff](${DIFF_URL}) | [Create PR](${PR_BASE_URL}) |" >> "$GITHUB_STEP_SUMMARY"
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Existing branch* | Skipped | - | - | [View Diff](${DIFF_URL}) | [Create PR](${PR_BASE_URL}) |" >> "$SOLVER_ROWS_FILE"
                 SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}"
                 SUCCEEDED_BRANCHES="${SUCCEEDED_BRANCHES} ${BRANCH}"
                 continue
@@ -907,7 +910,7 @@ jobs:
 
               if ! retry_cmd gh issue view "$ISSUE_NUM" --repo "$UPSTREAM" --json title,body,comments,state > "$ISSUE_FILE"; then
                 FAILED="${FAILED} #${ISSUE_NUM}(${BRANCH})"
-                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Fetch error* | Failed (Issue not found or GitHub API unavailable) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | *Fetch error* | Failed (Issue not found or GitHub API unavailable) | - | - | - | - |" >> "$SOLVER_ROWS_FILE"
                 continue
               fi
 
@@ -977,21 +980,19 @@ jobs:
               if [ "${RUN_PRECHECK}" = "true" ]; then
                 run_precheck "$ISSUE_NUM" "$ISSUE_TITLE" "$ISSUE_SNAPSHOT" "$PRECHECK_PROMPT_FILE" "$PRECHECK_LOG_FILE" "refs/base/${SAFE_BRANCH_ID}"
                 CLEAN_PRECHECK_REASON=$(printf '%s' "$PRECHECK_REASON" | tr '|\r\n`' '   ' | cut -c1-180)
-                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | **${PRECHECK_VERDICT}** | \`${PRECHECK_MODEL}\` | ${CLEAN_PRECHECK_REASON} |" >> "$PRECHECK_DETAILS_FILE"
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | \`${PRECHECK_MODEL}\` | ${CLEAN_PRECHECK_REASON} | **${PRECHECK_VERDICT}** |" >> "$PRECHECK_DETAILS_FILE"
 
                 if [ "${PRECHECK_ONLY}" = "true" ]; then
-                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Pre-check only (**${PRECHECK_VERDICT}**) | \`${PRECHECK_MODEL}\` | ${CLEAN_PRECHECK_REASON} | - | - |" >> "$GITHUB_STEP_SUMMARY"
                   continue
                 fi
 
                 if [ "${PRECHECK_VERDICT}" = "NO" ]; then
                   echo "::notice::Skipping coding for #${ISSUE_NUM}: pre-check returned NO (${CLEAN_PRECHECK_REASON})"
-                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Skipped by pre-check (**NO**) | \`${PRECHECK_MODEL}\` | ${CLEAN_PRECHECK_REASON} | - | - |" >> "$GITHUB_STEP_SUMMARY"
                   continue
                 fi
               fi
 
-              # Build coding prompt now and queue for Phase 2
+              # Build coding prompt now and queue only valid (YES) issues for Phase 2
               {
                 printf 'ROLE: Senior Rust/Tauri engineer making a minimal, cross-platform, CI- and Flatpak-passing patch in %s.\n' "$UPSTREAM"
                 printf 'TASK: Solve issue #%s (%s) on branch %s.\n' "$ISSUE_NUM" "$ISSUE_TITLE" "$BRANCH"
@@ -1027,12 +1028,12 @@ jobs:
 
           if [ -s "$PRECHECK_DETAILS_FILE" ]; then
             {
+              echo "### Pre-Check Summary (All Queued Issues)"
               echo ""
-              echo "### Pre-Check Summary (Proceed to Code?)"
-              echo ""
-              echo "| Issue | Title | Proceed? | Model | Reason |"
+              echo "| Issue | Title | Model | Reason | Issue Valid? (YES/NO) |"
               echo "| :--- | :--- | :--- | :--- | :--- |"
               cat "$PRECHECK_DETAILS_FILE"
+              echo ""
             } >> "$GITHUB_STEP_SUMMARY"
           fi
 
@@ -1045,7 +1046,7 @@ jobs:
               NOW_TS=$(date +%s)
               if [ $((NOW_TS - JOB_START_TS)) -ge "$JOB_MAX_SECS" ]; then
                 echo "::warning::Approaching job timeout (340m). Stopping before #${ISSUE_NUM} so completed work is preserved."
-                echo "| [#${ISSUE_NUM}](https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}) | ${ISSUE_TITLE} | Deferred (approaching 355m job timeout) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                echo "| [#${ISSUE_NUM}](https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}) | ${ISSUE_TITLE} | Deferred (approaching 355m job timeout) | - | - | - | - |" >> "$SOLVER_ROWS_FILE"
                 break
               fi
 
@@ -1105,22 +1106,32 @@ jobs:
 
                   SUCCEEDED="${SUCCEEDED} #${ISSUE_NUM}"
                   SUCCEEDED_BRANCHES="${SUCCEEDED_BRANCHES} ${BRANCH}"
-                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Solved | \`${SOLVED_MODEL}\` | ${SUMMARY_CELL} | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$GITHUB_STEP_SUMMARY"
+                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Solved | \`${SOLVED_MODEL}\` | ${SUMMARY_CELL} | [View Diff](${DIFF_URL}) | [Create PR](${PR_URL}) |" >> "$SOLVER_ROWS_FILE"
                 else
                   FAILED="${FAILED} #${ISSUE_NUM}"
-                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Push failed | \`${SOLVED_MODEL}\` | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Push failed | \`${SOLVED_MODEL}\` | - | - | - |" >> "$SOLVER_ROWS_FILE"
                 fi
               else
                 FAILED="${FAILED} #${ISSUE_NUM}"
                 CLEAN_ERR=$(printf '%s' "${LAST_ATTEMPT_ERROR:-Failed}" | tr '|\r\n`' '   ' | cut -c1-120)
-                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Failed (${CLEAN_ERR}) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Failed (${CLEAN_ERR}) | - | - | - | - |" >> "$SOLVER_ROWS_FILE"
               fi
             done < "$PHASE1_QUEUE_FILE"
           fi
 
+          if [ -s "$SOLVER_ROWS_FILE" ]; then
+            {
+              echo "### Solver Results"
+              echo ""
+              echo "| Issue | Title | Status | Model | Changes | Diff | PR |"
+              echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
+              cat "$SOLVER_ROWS_FILE"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
           if [ -s "$PR_DETAILS_FILE" ]; then
             {
-              echo ""
               echo "### Generated PR Summaries"
               echo ""
               cat "$PR_DETAILS_FILE"
