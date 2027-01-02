@@ -21,12 +21,12 @@ on:
         required: false
         default: false
       run_precheck:
-        description: "Verify if bug exists / feature is feasible before coding (uses nemotron-3.5-lightning-free first)"
+        description: "Phase 1: pre-check ALL issues before solving any (uses nemotron-3.5-lightning-free first)"
         type: boolean
         required: false
         default: true
       precheck_only:
-        description: "Stop after pre-check summary (do not write code)"
+        description: "Stop after Phase 1 pre-check summary (do not write code)"
         type: boolean
         required: false
         default: false
@@ -317,7 +317,7 @@ jobs:
               | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
           fi
 
-          # Pre-check always runs nemotron-3.5-lightning-free first, then falls back to FREE_MODELS
+          # Phase 1 pre-check always runs nemotron-3.5-lightning-free first, then falls back to FREE_MODELS
           PRECHECK_MODELS=$(printf "%s\n" \
             "opencode/nemotron-3.5-lightning-free" \
             $(printf '%s\n' $FREE_MODELS) \
@@ -339,8 +339,8 @@ jobs:
             echo ""
             echo "- **Issues queued:** \`${ISSUE_LIST}\`"
             echo "- **Cargo manifest:** \`${CARGO_PATH}\`"
-            echo "- **Pre-check:** \`${RUN_PRECHECK}\` (\`precheck_only=${PRECHECK_ONLY}\`, models: \`${PRECHECK_MODELS}\`)"
-            echo "- **Coding models (priority order):** \`${FREE_MODELS}\` (timeout: \`${TIMEOUT_MINS}m\` each, \`nemotron_first=${NEMOTRON_FIRST}\`, stall watchdog: \`90s\`)"
+            echo "- **Phase 1 Pre-check:** \`${RUN_PRECHECK}\` (\`precheck_only=${PRECHECK_ONLY}\`, models: \`${PRECHECK_MODELS}\`)"
+            echo "- **Phase 2 Coding models (priority order):** \`${FREE_MODELS}\` (timeout: \`${TIMEOUT_MINS}m\` each, \`nemotron_first=${NEMOTRON_FIRST}\`, stall watchdog: \`90s\`)"
             echo "- **Push auth:** \`${TOKEN_MODE}\`"
             echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${EXPLICIT_TARGETS:+ (\`${EXPLICIT_TARGETS}\`)}${ALL_FORK_BRANCHES:+ (auto-discovered: \`${ALL_FORK_BRANCHES}\`)}"
             echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (strict: only splits when checked or \`item_range\` is set)"
@@ -358,6 +358,8 @@ jobs:
           : > "$PRECHECK_DETAILS_FILE"
           PR_DETAILS_FILE="/tmp/pr-details-blocks.md"
           : > "$PR_DETAILS_FILE"
+          PHASE1_QUEUE_FILE="/tmp/phase1-approved-queue.tsv"
+          : > "$PHASE1_QUEUE_FILE"
 
           extract_pr_summary_from_file() {
             local file_path="$1"
@@ -511,7 +513,7 @@ jobs:
 
             {
               printf 'ROLE: Senior Rust/Tauri engineer performing a READ-ONLY pre-check for %s.\n' "$UPSTREAM"
-              printf 'TASK: Before writing any code, check whether issue #%s (%s) is a real, reproducible bug in the current repository OR a feasible feature that can be implemented cleanly without modifying Cargo.toml/Cargo.lock or breaking offline Flatpak builds.\n\n' "$ISSUE_NUM" "$ISSUE_TITLE"
+              printf 'TASK: Before writing any code, check whether issue #%s (%s) is a real, reproducible bug in the current repository OR a feasible feature that can be implemented cleanly without modifying Cargo.toml/Cargo.lock or breaking offline Flatpak builds.\n\n' "$issue_num" "$issue_title"
               printf 'ISSUE SNAPSHOT:\n%s\n\n' "$issue_snapshot"
               printf '%s\n' 'RULES:'
               printf '%s\n' '1. READ-ONLY CHECK: Do NOT modify any source files. Do NOT read or write outside the repository root (NEVER access ~/.cargo/registry or /tmp).'
@@ -807,6 +809,10 @@ jobs:
           FAILED=""
           RECENT_COMMITS=$(git log -n 5 --oneline refs/upstream/master 2>/dev/null || true)
 
+          echo "========================================================"
+          echo "PHASE 1: Prepare & Pre-Check ALL issues before coding"
+          echo "========================================================"
+
           for ISSUE_NUM in $ISSUE_LIST; do
             NOW_TS=$(date +%s)
             if [ $((NOW_TS - JOB_START_TS)) -ge "$JOB_MAX_SECS" ]; then
@@ -843,13 +849,11 @@ jobs:
               PRECHECK_PROMPT_FILE="/tmp/opencode-precheck-prompt-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               PRECHECK_LOG_FILE="/tmp/opencode-precheck-log-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               PROMPT_FILE="/tmp/opencode-prompt-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
-              LOG_FILE="/tmp/opencode-log-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
-              ERR_FILE="/tmp/opencode-err-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               UPSTREAM_URL="https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}"
               DIFF_URL="https://github.com/${FORK}/compare/master...${BRANCH}"
               PR_BASE_URL="https://github.com/${UPSTREAM}/compare/master...${FORK%%/*}:${FORK##*/}:${BRANCH}?expand=1"
 
-              rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PRECHECK_PROMPT_FILE" "$PRECHECK_LOG_FILE" "$PROMPT_FILE" "$LOG_FILE" "$ERR_FILE" .pr-summary.md .precheck.md /tmp/last-pr-summary.md
+              rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PRECHECK_PROMPT_FILE" "$PRECHECK_LOG_FILE" "$PROMPT_FILE" .pr-summary.md .precheck.md /tmp/last-pr-summary.md
               git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
               git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
 
@@ -969,7 +973,7 @@ jobs:
 
               ISSUE_SNAPSHOT=$(jq -c '{issue, state, title, body, comments_summary_reference_only, recent_commits, cargo_manifest, candidate_code_hits, tauri_commands}' "$ISSUE_FILE")
 
-              # --- Pre-check phase (on by default, uses nemotron-3.5-lightning-free first) ---
+              # --- Run read-only pre-check for this issue (if enabled) ---
               if [ "${RUN_PRECHECK}" = "true" ]; then
                 run_precheck "$ISSUE_NUM" "$ISSUE_TITLE" "$ISSUE_SNAPSHOT" "$PRECHECK_PROMPT_FILE" "$PRECHECK_LOG_FILE" "refs/base/${SAFE_BRANCH_ID}"
                 CLEAN_PRECHECK_REASON=$(printf '%s' "$PRECHECK_REASON" | tr '|\r\n`' '   ' | cut -c1-180)
@@ -987,6 +991,7 @@ jobs:
                 fi
               fi
 
+              # Build coding prompt now and queue for Phase 2
               {
                 printf 'ROLE: Senior Rust/Tauri engineer making a minimal, cross-platform, CI- and Flatpak-passing patch in %s.\n' "$UPSTREAM"
                 printf 'TASK: Solve issue #%s (%s) on branch %s.\n' "$ISSUE_NUM" "$ISSUE_TITLE" "$BRANCH"
@@ -1015,6 +1020,45 @@ jobs:
                 printf '%s\n' 'PR_SUMMARY:'
                 printf '%s\n' '- <2-3 crisp bullets describing ONLY the concrete changes you made>'
               } > "$PROMPT_FILE"
+
+              printf '%s\t%s\t%s\t%s\n' "$ISSUE_NUM" "$BRANCH" "$SAFE_BRANCH_ID" "$ISSUE_TITLE" >> "$PHASE1_QUEUE_FILE"
+            done
+          done
+
+          if [ -s "$PRECHECK_DETAILS_FILE" ]; then
+            {
+              echo ""
+              echo "### Pre-Check Summary (Proceed to Code?)"
+              echo ""
+              echo "| Issue | Title | Proceed? | Model | Reason |"
+              echo "| :--- | :--- | :--- | :--- | :--- |"
+              cat "$PRECHECK_DETAILS_FILE"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "${PRECHECK_ONLY}" != "true" ] && [ -s "$PHASE1_QUEUE_FILE" ]; then
+            echo "========================================================"
+            echo "PHASE 2: Solve all approved issues"
+            echo "========================================================"
+
+            while IFS=$'\t' read -r ISSUE_NUM BRANCH SAFE_BRANCH_ID ISSUE_TITLE; do
+              NOW_TS=$(date +%s)
+              if [ $((NOW_TS - JOB_START_TS)) -ge "$JOB_MAX_SECS" ]; then
+                echo "::warning::Approaching job timeout (340m). Stopping before #${ISSUE_NUM} so completed work is preserved."
+                echo "| [#${ISSUE_NUM}](https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}) | ${ISSUE_TITLE} | Deferred (approaching 355m job timeout) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                break
+              fi
+
+              PROMPT_FILE="/tmp/opencode-prompt-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
+              LOG_FILE="/tmp/opencode-log-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
+              ERR_FILE="/tmp/opencode-err-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
+              UPSTREAM_URL="https://github.com/${UPSTREAM}/issues/${ISSUE_NUM}"
+              DIFF_URL="https://github.com/${FORK}/compare/master...${BRANCH}"
+              PR_BASE_URL="https://github.com/${UPSTREAM}/compare/master...${FORK%%/*}:${FORK##*/}:${BRANCH}?expand=1"
+
+              git reset --hard "refs/base/${SAFE_BRANCH_ID}"
+              git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
+              git checkout -B "$BRANCH"
 
               COMMIT_MSG="fix: resolve upstream issue #${ISSUE_NUM}"
               if run_opencode_attempts "$PROMPT_FILE" "$LOG_FILE" "$ERR_FILE" "$COMMIT_MSG" "refs/base/${SAFE_BRANCH_ID}"; then
@@ -1071,18 +1115,7 @@ jobs:
                 CLEAN_ERR=$(printf '%s' "${LAST_ATTEMPT_ERROR:-Failed}" | tr '|\r\n`' '   ' | cut -c1-120)
                 echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Failed (${CLEAN_ERR}) | - | - | - | - |" >> "$GITHUB_STEP_SUMMARY"
               fi
-            done
-          done
-
-          if [ -s "$PRECHECK_DETAILS_FILE" ]; then
-            {
-              echo ""
-              echo "### Pre-Check Summary (Proceed to Code?)"
-              echo ""
-              echo "| Issue | Title | Proceed? | Model | Reason |"
-              echo "| :--- | :--- | :--- | :--- | :--- |"
-              cat "$PRECHECK_DETAILS_FILE"
-            } >> "$GITHUB_STEP_SUMMARY"
+            done < "$PHASE1_QUEUE_FILE"
           fi
 
           if [ -s "$PR_DETAILS_FILE" ]; then
