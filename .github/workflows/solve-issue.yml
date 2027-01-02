@@ -520,11 +520,12 @@ jobs:
               printf 'ISSUE SNAPSHOT:\n%s\n\n' "$issue_snapshot"
               printf '%s\n' 'RULES:'
               printf '%s\n' '1. READ-ONLY CHECK: Do NOT modify any source files. Do NOT read or write outside the repository root (NEVER access ~/.cargo/registry or /tmp).'
-              printf '%s\n' '2. Write your verdict to .precheck.md in the repository root using EXACTLY this format (reason first, then final YES/NO answer):'
+              printf '%s\n' '2. NO BROAD REPO SCANS OR SUB-AGENTS: Do NOT call Read . or spawn an Explore sub-agent. Answer directly from ISSUE SNAPSHOT (candidate_code_hits, repo_files, tauri_commands) and at most 1-3 targeted single-file reads if strictly needed.'
+              printf '%s\n' '3. Write your verdict to .precheck.md in the repository root using EXACTLY this format (reason first, then final YES/NO answer):'
               printf '%s\n' 'REASON: <1-2 crisp sentences stating if the bug exists in code / if the feature is feasible, citing file(s) if possible>'
               printf '%s\n' 'ISSUE_VALID: YES'
               printf '%s\n' '   (Use ISSUE_VALID: NO if the bug clearly does not exist / is already fixed, or the feature cannot be implemented within Cargo.toml/Cargo.lock and Flatpak constraints.)'
-              printf '%s\n' '3. ALSO repeat those exact two lines (REASON: ... and ISSUE_VALID: YES/NO) at the end of your final message.'
+              printf '%s\n' '4. ALSO repeat those exact two lines (REASON: ... and ISSUE_VALID: YES/NO) at the end of your final message.'
             } > "$precheck_prompt_file"
 
             for PMODEL in $PRECHECK_MODELS; do
@@ -583,7 +584,7 @@ jobs:
           if m_p:
               v = m_p.group(1).upper()
               r = (m_r.group(1).strip() if m_r else "See pre-check log.")
-              print(f"{v}|{r[:240]}")
+              print(f"{v}|{r[:320]}")
           PYEOF
               )
 
@@ -979,7 +980,7 @@ jobs:
               # --- Run read-only pre-check for this issue (if enabled) ---
               if [ "${RUN_PRECHECK}" = "true" ]; then
                 run_precheck "$ISSUE_NUM" "$ISSUE_TITLE" "$ISSUE_SNAPSHOT" "$PRECHECK_PROMPT_FILE" "$PRECHECK_LOG_FILE" "refs/base/${SAFE_BRANCH_ID}"
-                CLEAN_PRECHECK_REASON=$(printf '%s' "$PRECHECK_REASON" | tr '|\r\n`' '   ' | cut -c1-180)
+                CLEAN_PRECHECK_REASON=$(printf '%s' "$PRECHECK_REASON" | tr '|\r\n`' '   ' | cut -c1-320)
                 echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | \`${PRECHECK_MODEL}\` | ${CLEAN_PRECHECK_REASON} | **${PRECHECK_VERDICT}** |" >> "$PRECHECK_DETAILS_FILE"
 
                 if [ "${PRECHECK_ONLY}" = "true" ]; then
