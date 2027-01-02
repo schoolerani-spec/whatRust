@@ -16,7 +16,17 @@ on:
         required: false
         default: "10"
       nemotron_first:
-        description: "Try opencode/nemotron-3.5-super-vl-free first"
+        description: "Try opencode/nemotron-3.5-super-vl-free first for coding"
+        type: boolean
+        required: false
+        default: false
+      run_precheck:
+        description: "Verify if bug exists / feature is feasible before coding (uses nemotron-3.5-lightning-free first)"
+        type: boolean
+        required: false
+        default: true
+      precheck_only:
+        description: "Stop after pre-check summary (do not write code)"
         type: boolean
         required: false
         default: false
@@ -192,6 +202,8 @@ jobs:
           EXTRA_NOTE: ${{ inputs.extra_instructions }}
           RAW_TIMEOUT: ${{ inputs.model_timeout }}
           NEMOTRON_FIRST: ${{ inputs.nemotron_first }}
+          RUN_PRECHECK: ${{ inputs.run_precheck }}
+          PRECHECK_ONLY: ${{ inputs.precheck_only }}
           SKIP_EXISTING: ${{ inputs.skip_existing_branches }}
           IMPROVE_EXISTING: ${{ inputs.improve_existing_branch }}
           RAW_TARGET_BRANCH: ${{ inputs.target_branch }}
@@ -305,10 +317,18 @@ jobs:
               | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
           fi
 
+          # Pre-check always runs nemotron-3.5-lightning-free first, then falls back to FREE_MODELS
+          PRECHECK_MODELS=$(printf "%s\n" \
+            "opencode/nemotron-3.5-lightning-free" \
+            $(printf '%s\n' $FREE_MODELS) \
+            | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
+
           echo "=== OpenCode Environment ==="
           opencode --version 2>/dev/null || echo "opencode --version unavailable"
           node --version 2>/dev/null || echo "node --version unavailable"
-          echo "Selected free models (priority order): ${FREE_MODELS}"
+          echo "Pre-check enabled: ${RUN_PRECHECK} (precheck_only: ${PRECHECK_ONLY})"
+          echo "Pre-check models (priority order): ${PRECHECK_MODELS}"
+          echo "Selected coding models (priority order): ${FREE_MODELS}"
           echo "nemotron_first: ${NEMOTRON_FIRST}"
           echo "Timeout (all models): ${TIMEOUT_MINS}m (90s stall watchdog enabled)"
           echo "Multi-item mode: ${MULTI_ITEM} (item_range: ${ITEM_RANGE:-none})"
@@ -319,7 +339,8 @@ jobs:
             echo ""
             echo "- **Issues queued:** \`${ISSUE_LIST}\`"
             echo "- **Cargo manifest:** \`${CARGO_PATH}\`"
-            echo "- **Models (priority order):** \`${FREE_MODELS}\` (timeout: \`${TIMEOUT_MINS}m\` each, \`nemotron_first=${NEMOTRON_FIRST}\`, stall watchdog: \`90s\`)"
+            echo "- **Pre-check:** \`${RUN_PRECHECK}\` (\`precheck_only=${PRECHECK_ONLY}\`, models: \`${PRECHECK_MODELS}\`)"
+            echo "- **Coding models (priority order):** \`${FREE_MODELS}\` (timeout: \`${TIMEOUT_MINS}m\` each, \`nemotron_first=${NEMOTRON_FIRST}\`, stall watchdog: \`90s\`)"
             echo "- **Push auth:** \`${TOKEN_MODE}\`"
             echo "- **Improve existing branch:** \`${IMPROVE_EXISTING}\`${EXPLICIT_TARGETS:+ (\`${EXPLICIT_TARGETS}\`)}${ALL_FORK_BRANCHES:+ (auto-discovered: \`${ALL_FORK_BRANCHES}\`)}"
             echo "- **Multi-item issue mode:** \`${MULTI_ITEM}\` (strict: only splits when checked or \`item_range\` is set)"
@@ -333,6 +354,8 @@ jobs:
             echo "| :--- | :--- | :--- | :--- | :--- | :--- | :--- |"
           } >> "$GITHUB_STEP_SUMMARY"
 
+          PRECHECK_DETAILS_FILE="/tmp/precheck-summary-rows.md"
+          : > "$PRECHECK_DETAILS_FILE"
           PR_DETAILS_FILE="/tmp/pr-details-blocks.md"
           : > "$PR_DETAILS_FILE"
 
@@ -475,6 +498,104 @@ jobs:
             fi
           }
 
+          run_precheck() {
+            local issue_num="$1"
+            local issue_title="$2"
+            local issue_snapshot="$3"
+            local precheck_prompt_file="$4"
+            local precheck_log_file="$5"
+            local base_ref="$6"
+            PRECHECK_VERDICT="YES"
+            PRECHECK_MODEL="none"
+            PRECHECK_REASON="Proceeding (pre-check did not return a clear NO)"
+
+            {
+              printf 'ROLE: Senior Rust/Tauri engineer performing a READ-ONLY pre-check for %s.\n' "$UPSTREAM"
+              printf 'TASK: Before writing any code, check whether issue #%s (%s) is a real, reproducible bug in the current repository OR a feasible feature that can be implemented cleanly without modifying Cargo.toml/Cargo.lock or breaking offline Flatpak builds.\n\n' "$ISSUE_NUM" "$ISSUE_TITLE"
+              printf 'ISSUE SNAPSHOT:\n%s\n\n' "$issue_snapshot"
+              printf '%s\n' 'RULES:'
+              printf '%s\n' '1. READ-ONLY CHECK: Do NOT modify any source files. Do NOT read or write outside the repository root (NEVER access ~/.cargo/registry or /tmp).'
+              printf '%s\n' '2. Write your verdict to .precheck.md in the repository root using EXACTLY this format:'
+              printf '%s\n' 'PROCEED: YES'
+              printf '%s\n' 'REASON: <1-2 crisp sentences stating if the bug exists in code / if the feature is feasible, citing file(s) if possible>'
+              printf '%s\n' '   (Use PROCEED: NO if the bug clearly does not exist / is already fixed, or the feature cannot be implemented within Cargo.toml/Cargo.lock and Flatpak constraints.)'
+              printf '%s\n' '3. ALSO repeat those exact two lines (PROCEED: ... and REASON: ...) at the end of your final message.'
+            } > "$precheck_prompt_file"
+
+            for PMODEL in $PRECHECK_MODELS; do
+              echo "Pre-checking #${issue_num} with model: ${PMODEL} (read-only, timeout 3m, 90s stall watchdog)"
+              : > "$precheck_log_file"
+              rm -f .precheck.md
+              local p_prompt=""
+              p_prompt="$(cat "$precheck_prompt_file")"
+              local exit_code=0
+              local stalled=0
+
+              set +e
+              timeout --preserve-status "3m" \
+                opencode run --model "$PMODEL" "$p_prompt" </dev/null > "$precheck_log_file" 2>&1 &
+              local oc_pid=$!
+
+              local elapsed=0
+              while kill -0 "$oc_pid" 2>/dev/null; do
+                sleep 5
+                elapsed=$((elapsed + 5))
+                if [ "$elapsed" -ge 90 ]; then
+                  local cur_bytes
+                  cur_bytes=$(wc -c < "$precheck_log_file" 2>/dev/null | tr -d ' ')
+                  if [ "${cur_bytes:-0}" -lt 200 ]; then
+                    stalled=1
+                    kill -TERM "$oc_pid" 2>/dev/null || true
+                    sleep 2
+                    kill -KILL "$oc_pid" 2>/dev/null || true
+                    break
+                  fi
+                fi
+              done
+
+              wait "$oc_pid" 2>/dev/null
+              exit_code=$?
+              set -e
+
+              local raw_verdict=""
+              if [ -s ".precheck.md" ]; then
+                raw_verdict="$(cat .precheck.md)"
+              elif [ -s "$precheck_log_file" ]; then
+                raw_verdict="$(cat "$precheck_log_file")"
+              fi
+
+              # Ensure repo stays completely clean after read-only pre-check
+              rm -f .precheck.md
+              git reset --hard "$base_ref" >/dev/null 2>&1 || true
+              git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/ >/dev/null 2>&1 || true
+
+              local parsed
+              parsed=$(python3 - "$raw_verdict" <<'PYEOF'
+          import re, sys
+          text = re.sub(r'\x1b\[[0-9;]*m', '', sys.argv[1])
+          m_p = re.search(r'PROCEED\s*:\s*(YES|NO)\b', text, re.I)
+          m_r = re.search(r'REASON\s*:\s*([^\n]+)', text, re.I)
+          if m_p:
+              v = m_p.group(1).upper()
+              r = (m_r.group(1).strip() if m_r else "See pre-check log.")
+              print(f"{v}|{r[:240]}")
+          PYEOF
+              )
+
+              if [ -n "$parsed" ]; then
+                PRECHECK_VERDICT="${parsed%%|*}"
+                PRECHECK_REASON="${parsed#*|}"
+                PRECHECK_MODEL="$PMODEL"
+                echo "Pre-check #${issue_num} (${PMODEL}): PROCEED=${PRECHECK_VERDICT} — ${PRECHECK_REASON}"
+                return 0
+              else
+                echo "::warning::Pre-check ${PMODEL} produced no verdict for #${issue_num}: $(diagnose_attempt "$precheck_log_file" "$exit_code" "$PMODEL" "$stalled")"
+              fi
+            done
+
+            return 0
+          }
+
           verify_all_gates() {
             local err_file="$1"
             local out=""
@@ -482,9 +603,9 @@ jobs:
             GATE_SHORT=""
             : > "$err_file"
 
-            # Remove temporary in-repo summary file if present before checking/staging
+            # Remove temporary in-repo summary/precheck files before checking/staging
             cp -f .pr-summary.md /tmp/last-pr-summary.md 2>/dev/null || rm -f /tmp/last-pr-summary.md
-            rm -f .pr-summary.md
+            rm -f .pr-summary.md .precheck.md
 
             # 0. Guard against accidental Cargo.toml / Cargo.lock drift (staged AND unstaged)
             local touched_manifests
@@ -603,7 +724,7 @@ jobs:
             for MODEL in $FREE_MODELS; do
               echo "Trying model: ${MODEL} (timeout ${TIMEOUT_MINS}m, 90s stall watchdog)"
               : > "$log_file"
-              rm -f .pr-summary.md /tmp/last-pr-summary.md
+              rm -f .pr-summary.md .precheck.md /tmp/last-pr-summary.md
               local exit_code=0
               local stalled=0
               local full_prompt=""
@@ -660,7 +781,7 @@ jobs:
               fi
 
               if verify_all_gates "$err_file"; then
-                rm -f .pr-summary.md
+                rm -f .pr-summary.md .precheck.md
                 git clean -fd -e target/ -e src-tauri/target/ -e node_modules/ -e dist/ -e build/
                 git add -A
                 if ! git diff --cached --quiet; then
@@ -719,6 +840,8 @@ jobs:
               BODY_FILE="/tmp/opencode-body-${ISSUE_NUM}-${SAFE_BRANCH_ID}.md"
               DIFF_FILE="/tmp/opencode-diff-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               CMDS_FILE="/tmp/opencode-cmds-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
+              PRECHECK_PROMPT_FILE="/tmp/opencode-precheck-prompt-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
+              PRECHECK_LOG_FILE="/tmp/opencode-precheck-log-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               PROMPT_FILE="/tmp/opencode-prompt-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               LOG_FILE="/tmp/opencode-log-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
               ERR_FILE="/tmp/opencode-err-${ISSUE_NUM}-${SAFE_BRANCH_ID}.txt"
@@ -726,7 +849,7 @@ jobs:
               DIFF_URL="https://github.com/${FORK}/compare/master...${BRANCH}"
               PR_BASE_URL="https://github.com/${UPSTREAM}/compare/master...${FORK%%/*}:${FORK##*/}:${BRANCH}?expand=1"
 
-              rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PROMPT_FILE" "$LOG_FILE" "$ERR_FILE" .pr-summary.md /tmp/last-pr-summary.md
+              rm -f "$ISSUE_FILE" "$BODY_FILE" "$DIFF_FILE" "$CMDS_FILE" "$PRECHECK_PROMPT_FILE" "$PRECHECK_LOG_FILE" "$PROMPT_FILE" "$LOG_FILE" "$ERR_FILE" .pr-summary.md .precheck.md /tmp/last-pr-summary.md
               git update-ref -d "refs/base/${SAFE_BRANCH_ID}" 2>/dev/null || true
               git update-ref -d "refs/remotes/fork/${SAFE_BRANCH_ID}" 2>/dev/null || true
 
@@ -846,6 +969,24 @@ jobs:
 
               ISSUE_SNAPSHOT=$(jq -c '{issue, state, title, body, comments_summary_reference_only, recent_commits, cargo_manifest, candidate_code_hits, tauri_commands}' "$ISSUE_FILE")
 
+              # --- Pre-check phase (on by default, uses nemotron-3.5-lightning-free first) ---
+              if [ "${RUN_PRECHECK}" = "true" ]; then
+                run_precheck "$ISSUE_NUM" "$ISSUE_TITLE" "$ISSUE_SNAPSHOT" "$PRECHECK_PROMPT_FILE" "$PRECHECK_LOG_FILE" "refs/base/${SAFE_BRANCH_ID}"
+                CLEAN_PRECHECK_REASON=$(printf '%s' "$PRECHECK_REASON" | tr '|\r\n`' '   ' | cut -c1-180)
+                echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | **${PRECHECK_VERDICT}** | \`${PRECHECK_MODEL}\` | ${CLEAN_PRECHECK_REASON} |" >> "$PRECHECK_DETAILS_FILE"
+
+                if [ "${PRECHECK_ONLY}" = "true" ]; then
+                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Pre-check only (**${PRECHECK_VERDICT}**) | \`${PRECHECK_MODEL}\` | ${CLEAN_PRECHECK_REASON} | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                  continue
+                fi
+
+                if [ "${PRECHECK_VERDICT}" = "NO" ]; then
+                  echo "::notice::Skipping coding for #${ISSUE_NUM}: pre-check returned NO (${CLEAN_PRECHECK_REASON})"
+                  echo "| [#${ISSUE_NUM}](${UPSTREAM_URL}) | ${ISSUE_TITLE} | Skipped by pre-check (**NO**) | \`${PRECHECK_MODEL}\` | ${CLEAN_PRECHECK_REASON} | - | - |" >> "$GITHUB_STEP_SUMMARY"
+                  continue
+                fi
+              fi
+
               {
                 printf 'ROLE: Senior Rust/Tauri engineer making a minimal, cross-platform, CI- and Flatpak-passing patch in %s.\n' "$UPSTREAM"
                 printf 'TASK: Solve issue #%s (%s) on branch %s.\n' "$ISSUE_NUM" "$ISSUE_TITLE" "$BRANCH"
@@ -932,6 +1073,17 @@ jobs:
               fi
             done
           done
+
+          if [ -s "$PRECHECK_DETAILS_FILE" ]; then
+            {
+              echo ""
+              echo "### Pre-Check Summary (Proceed to Code?)"
+              echo ""
+              echo "| Issue | Title | Proceed? | Model | Reason |"
+              echo "| :--- | :--- | :--- | :--- | :--- |"
+              cat "$PRECHECK_DETAILS_FILE"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
           if [ -s "$PR_DETAILS_FILE" ]; then
             {
