@@ -545,7 +545,7 @@ jobs:
                 if [ "$elapsed" -ge 90 ]; then
                   local cur_bytes
                   cur_bytes=$(wc -c < "$precheck_log_file" 2>/dev/null | tr -d ' ')
-                  if [ "${cur_bytes:-0}" -lt 200 ]; then
+                  if [ "${cur_bytes:-0}" -lt 200 ] && ! grep -qE 'Explore|→ Read|build ·|Read \.' "$precheck_log_file" 2>/dev/null; then
                     stalled=1
                     kill -TERM "$oc_pid" 2>/dev/null || true
                     sleep 2
